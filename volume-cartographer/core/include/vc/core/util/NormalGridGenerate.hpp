@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <array>
-#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -20,12 +19,6 @@
 namespace vc::core::util {
 
 enum class NormalGridSliceDirection { XY, XZ, YZ };
-
-struct NormalGridBatchPlan {
-    size_t bytesPerSlice = 0;
-    size_t chunkSizeTarget = 1;
-    size_t estimatedBatchBytes = 0;
-};
 
 struct NormalGridSampledSlice {
     size_t sliceIndex = 0;
@@ -116,279 +109,223 @@ inline std::vector<NormalGridSampledChunkPlan> planNormalGridSampledChunks(
     return plans;
 }
 
-inline NormalGridBatchPlan planNormalGridBatch(
-    const std::vector<size_t>& shape,
-    const std::vector<size_t>& sourceChunkShape,
-    NormalGridSliceDirection direction,
-    size_t chunkBudgetMiB,
-    size_t bytesPerVoxel = 1)
-{
-    if (shape.size() != 3 || sourceChunkShape.size() != 3) {
-        throw std::runtime_error("planNormalGridBatch expects 3D ZYX shape/chunkShape");
-    }
-    if (bytesPerVoxel == 0) {
-        throw std::runtime_error("bytesPerVoxel must be > 0");
-    }
-
-    const size_t budgetBytes = chunkBudgetMiB * 1024ull * 1024ull;
-    const size_t sliceAxis = normalGridSliceAxis(direction);
-    const size_t sourceChunkSliceAxisLen = sourceChunkShape[sliceAxis];
-
-    size_t bytesPerSlice = 0;
-    switch (direction) {
-    case NormalGridSliceDirection::XY:
-        bytesPerSlice = shape[1] * shape[2] * bytesPerVoxel;
-        break;
-    case NormalGridSliceDirection::XZ:
-        bytesPerSlice = shape[0] * shape[2] * bytesPerVoxel;
-        break;
-    case NormalGridSliceDirection::YZ:
-        bytesPerSlice = shape[0] * shape[1] * bytesPerVoxel;
-        break;
-    }
-
-    // N = clamp(1, sourceChunkSliceAxisLen, floor(budget / bytesPerSlice)).
-    // Capping at sourceChunkSliceAxisLen means at most one chunk-walk per
-    // source chunk; raising budget above (sourceChunkSliceAxisLen *
-    // bytesPerSlice) buys nothing beyond that.
-    size_t chunkSizeTarget = 1;
-    if (bytesPerSlice > 0 && budgetBytes > 0) {
-        chunkSizeTarget = std::max<size_t>(1, budgetBytes / bytesPerSlice);
-    }
-    if (sourceChunkSliceAxisLen > 0) {
-        chunkSizeTarget = std::min(chunkSizeTarget, sourceChunkSliceAxisLen);
-    }
-
-    return NormalGridBatchPlan{
-        bytesPerSlice,
-        chunkSizeTarget,
-        bytesPerSlice * chunkSizeTarget,
-    };
-}
-
-struct BinarySliceTarget {
-    cv::Mat* binarySlice = nullptr;     // pre-allocated full-extent CV_8U slice; written by the helper
-    int localSliceIndex = 0;            // 0..sourceChunkShape[sliceAxis]-1
-    bool anyNonZero = false;            // out: set true if any voxel of this slice is non-zero
-};
-
-namespace detail {
-
-template <NormalGridSliceDirection Dir>
-inline void distributeChunk(
-    const std::byte* chunkBytes,
-    const std::array<int, 3>& chunkShape,           // ZYX
-    int validD, int validH, int validW,
-    int rowOffset, int colOffset,
-    std::span<const int> sliceForLocal,             // size = sourceSliceAxisLen, -1 for none
-    std::span<BinarySliceTarget> targets,
-    std::span<std::atomic<uint8_t>> anyFlags,
-    uint8_t threshold)
-{
-    const int H = chunkShape[1];
-    const int W = chunkShape[2];
-    const auto* chunk = reinterpret_cast<const uint8_t*>(chunkBytes);
-
-    for (int lz = 0; lz < validD; ++lz) {
-        for (int ly = 0; ly < validH; ++ly) {
-            const uint8_t* row = chunk + (lz * H + ly) * W;
-            for (int lx = 0; lx < validW; ++lx) {
-                int local;
-                int dr;
-                int dc;
-                if constexpr (Dir == NormalGridSliceDirection::XY) {
-                    local = lz; dr = rowOffset + ly; dc = colOffset + lx;
-                } else if constexpr (Dir == NormalGridSliceDirection::XZ) {
-                    local = ly; dr = rowOffset + lz; dc = colOffset + lx;
-                } else { // YZ
-                    local = lx; dr = rowOffset + lz; dc = colOffset + ly;
-                }
-                const int slot = sliceForLocal[local];
-                if (slot < 0) continue;
-                const bool on = row[lx] >= threshold;
-                targets[slot].binarySlice->ptr<uint8_t>(dr)[dc] =
-                    on ? static_cast<uint8_t>(255) : static_cast<uint8_t>(0);
-                if (on) {
-                    anyFlags[slot].store(1, std::memory_order_relaxed);
-                }
-            }
-        }
-    }
-}
-
-}  // namespace detail
-
-// Walk the chunk grid of one chunk-aligned slab along the slice axis,
-// decode each chunk through the native reader (absent chunks are background), and distribute voxels into the caller-provided binary slice
-// batch. Each target's cv::Mat is pre-allocated zero CV_8U at the slice
-// extent given by normalGridSliceSize(volumeShape, direction); the helper
-// writes 255 where voxel >= threshold, 0 otherwise, and toggles anyNonZero.
-// The default threshold 1 keeps "any non-zero voxel is surface"; pass a
-// higher value to binarize an 8-bit probability map (e.g. 51 for p >= 0.2).
-//
-// `ioThreads` overrides the OMP team size for the chunk-read loop. Pass 0
-// to keep the OMP default (omp_get_max_threads()). Useful as an IO-bound
-// lever — read syscalls block, so oversubscribing cores lets the kernel
-// keep more concurrent reads in flight without starving compute on the
-// critical path.
-//
-// Parallel chunk assembly; no global slab buffer.
-inline void fillBinarySliceBatchFromArray(
-    vcr::zarr::OpenedArray& source,
-    NormalGridSliceDirection direction,
-    int sliceAxisChunkIndex,
-    const std::array<int, 3>& volumeShape,
-    const std::array<int, 3>& sourceChunkShape,
-    std::span<BinarySliceTarget> targets,
-    int ioThreads = 0,
-    uint8_t threshold = 1)
-{
-    if (targets.empty()) {
-        return;
-    }
-    if (threshold == 0) {
-        throw std::runtime_error(
-            "fillBinarySliceBatchFromVolume: threshold must be >= 1");
-    }
-    if (source.meta.dtype != "|u1") {
-        throw std::runtime_error(
-            "fillBinarySliceBatchFromArray currently supports uint8 volumes only");
-    }
-    if (source.meta.fill != std::vector<std::uint8_t>{0}) {
-        throw std::runtime_error(
-            "input volume has non-zero zarr fill_value (" +
-            source.meta.raw.value("fill_value", vcr::zarr::Json{}).dump() +
-            "); vc_gen_normalgrids requires fill_value=0 so that missing or "
-            "all-fill chunks can be treated as background. Re-export the "
-            "volume with fill_value=0 and retry.");
-    }
-
-    const int sliceAxis = static_cast<int>(normalGridSliceAxis(direction));
-    const int sourceSliceAxisLen = sourceChunkShape[sliceAxis];
-    if (sourceSliceAxisLen <= 0) {
-        throw std::runtime_error("source chunk slice-axis length must be > 0");
-    }
-
-    int axisA = 0;
-    int axisB = 0;
-    switch (direction) {
-    case NormalGridSliceDirection::XY: axisA = 1; axisB = 2; break;
-    case NormalGridSliceDirection::XZ: axisA = 0; axisB = 2; break;
-    case NormalGridSliceDirection::YZ: axisA = 0; axisB = 1; break;
-    }
-    const int chunkSizeA = sourceChunkShape[axisA];
-    const int chunkSizeB = sourceChunkShape[axisB];
-    const int volA = volumeShape[axisA];
-    const int volB = volumeShape[axisB];
-    const int Ca = (volA + chunkSizeA - 1) / chunkSizeA;
-    const int Cb = (volB + chunkSizeB - 1) / chunkSizeB;
-
-    // local-slice -> target slot
-    std::vector<int> sliceForLocal(static_cast<size_t>(sourceSliceAxisLen), -1);
-    for (size_t i = 0; i < targets.size(); ++i) {
-        const int local = targets[i].localSliceIndex;
-        if (local < 0 || local >= sourceSliceAxisLen) {
-            throw std::runtime_error(
-                "fillBinarySliceBatchFromArray: localSliceIndex out of range");
-        }
-        sliceForLocal[static_cast<size_t>(local)] = static_cast<int>(i);
-    }
-
-    const int D = sourceChunkShape[0];
-    const int H = sourceChunkShape[1];
-    const int W = sourceChunkShape[2];
-    const int volZ = volumeShape[0];
-    const int volY = volumeShape[1];
-    const int volX = volumeShape[2];
-
-    // Concurrent any-non-zero accumulators. Each (ca, cb) chunk maps to a
-    // disjoint slice region, so voxel writes don't race; the flag is the
-    // only cross-thread write.
-    std::vector<std::atomic<uint8_t>> anyFlags(targets.size());
-    for (auto& f : anyFlags) {
-        f.store(0, std::memory_order_relaxed);
-    }
-
-    const size_t chunkBytes = source.meta.chunkBytes();
-
-    // Each worker owns its output scratch; the native reader owns decoding.
-    std::exception_ptr failure;
-    std::mutex failureMutex;
-    const int teamSize = ioThreads > 0 ? ioThreads : omp_get_max_threads();
-    #pragma omp parallel num_threads(teamSize)
+// One chunk layer along the slice axis, decoded once and kept as one bit per
+// voxel (voxel >= threshold). Holding bits instead of full slices lets a memory
+// budget cover many more slices, so a chunk is rarely decoded twice.
+class BinaryChunkLayer {
+public:
+    // Reads the layer for `localSlices` (indices within the chunk). When the
+    // occupied chunks need more than `maxBytes`, the last slices are dropped:
+    // sliceCount() leading slices are held (at least one), and the caller reads
+    // the rest in another pass. Absent chunks are background.
+    // `ioThreads` overrides the OMP team size, 0 keeps the default; read syscalls
+    // block, so more threads than cores can help when IO-bound.
+    BinaryChunkLayer(
+        vcr::zarr::OpenedArray& source,
+        NormalGridSliceDirection direction,
+        size_t layerIndex,
+        std::span<const int> localSlices,
+        size_t maxBytes,
+        int ioThreads = 0,
+        uint8_t threshold = 1)
+        : sliceCount_(localSlices.size())
     {
-        std::vector<std::byte> scratch(chunkBytes);
+        if (threshold == 0) {
+            throw std::runtime_error("BinaryChunkLayer: threshold must be >= 1");
+        }
+        if (source.meta.dtype != "|u1") {
+            throw std::runtime_error("BinaryChunkLayer supports uint8 volumes only");
+        }
+        if (source.meta.fill != std::vector<std::uint8_t>{0}) {
+            throw std::runtime_error(
+                "input volume has non-zero zarr fill_value (" +
+                source.meta.raw.value("fill_value", vcr::zarr::Json{}).dump() +
+                "); vc_gen_normalgrids requires fill_value=0 so that missing or "
+                "all-fill chunks can be treated as background. Re-export the "
+                "volume with fill_value=0 and retry.");
+        }
 
-        #pragma omp for collapse(2) schedule(dynamic)
-        for (int ca = 0; ca < Ca; ++ca) {
-            for (int cb = 0; cb < Cb; ++cb) {
-                std::array<size_t, 3> chunkKey{};
-                chunkKey[static_cast<size_t>(sliceAxis)] = static_cast<size_t>(sliceAxisChunkIndex);
-                chunkKey[static_cast<size_t>(axisA)] = static_cast<size_t>(ca);
-                chunkKey[static_cast<size_t>(axisB)] = static_cast<size_t>(cb);
+        const size_t sliceAxis = normalGridSliceAxis(direction);
+        const size_t rowAxis = sliceAxis == 0 ? 1 : 0;
+        const size_t colAxis = sliceAxis == 2 ? 1 : 2;
+        const auto extent = [&](size_t axis) { return static_cast<size_t>(source.meta.shape[axis]); };
+        const auto chunk = [&](size_t axis) { return static_cast<size_t>(source.meta.chunks[axis]); };
+        const size_t sliceBegin = layerIndex * chunk(sliceAxis);
+        for (int local : localSlices) {
+            if (local < 0 || static_cast<size_t>(local) >= chunk(sliceAxis) ||
+                sliceBegin + static_cast<size_t>(local) >= extent(sliceAxis)) {
+                throw std::runtime_error("BinaryChunkLayer: local slice out of range");
+            }
+        }
+        const int chunkRows = static_cast<int>((extent(rowAxis) + chunk(rowAxis) - 1) / chunk(rowAxis));
+        const int chunkCols = static_cast<int>((extent(colAxis) + chunk(colAxis) - 1) / chunk(colAxis));
+        const std::array<size_t, 3> stride = {chunk(1) * chunk(2), chunk(2), 1};
+        const size_t chunkBytes = source.meta.chunkBytes();
 
-                try {
-                    if (!source.array->read_chunk(
-                            vcr::Index(chunkKey.begin(), chunkKey.end()),
-                            reinterpret_cast<std::uint8_t*>(scratch.data()), scratch.size())) {
-                        continue;
+        std::exception_ptr failure;
+        std::mutex mutex;  // failure, blocks_, bytes_, sliceCount_
+        const int teamSize = ioThreads > 0 ? ioThreads : omp_get_max_threads();
+        #pragma omp parallel num_threads(teamSize)
+        {
+            std::vector<uint8_t> voxels;
+            std::vector<uint8_t> columns;
+
+            #pragma omp for collapse(2) schedule(dynamic)
+            for (int row = 0; row < chunkRows; ++row) {
+                for (int col = 0; col < chunkCols; ++col) {
+                    try {
+                        std::array<size_t, 3> key{};
+                        key[sliceAxis] = layerIndex;
+                        key[rowAxis] = static_cast<size_t>(row);
+                        key[colAxis] = static_cast<size_t>(col);
+                        voxels.resize(chunkBytes);
+                        if (!source.array->read_chunk(
+                                vcr::Index(key.begin(), key.end()), voxels.data(), voxels.size())) {
+                            continue;
+                        }
+                        Block block;
+                        const size_t y = static_cast<size_t>(row) * chunk(rowAxis);
+                        const size_t x = static_cast<size_t>(col) * chunk(colAxis);
+                        block.rect = cv::Rect(
+                            static_cast<int>(x), static_cast<int>(y),
+                            static_cast<int>(std::min(chunk(colAxis), extent(colAxis) - x)),
+                            static_cast<int>(std::min(chunk(rowAxis), extent(rowAxis) - y)));
+                        size_t wanted;
+                        {
+                            std::lock_guard lock(mutex);
+                            wanted = sliceCount_;
+                        }
+                        pack(voxels.data(), stride[sliceAxis], stride[rowAxis], stride[colAxis],
+                             localSlices.first(wanted), threshold, columns, block);
+                        std::lock_guard lock(mutex);
+                        if (!trim(block)) continue;
+                        bytes_ += block.bits.size();
+                        blocks_.push_back(std::move(block));
+                        while (bytes_ > maxBytes && sliceCount_ > 1) {
+                            sliceCount_ -= (sliceCount_ + 7) / 8;
+                            std::erase_if(blocks_, [&](Block& held) { return !trim(held); });
+                            bytes_ = 0;
+                            for (const auto& held : blocks_) bytes_ += held.bits.size();
+                        }
+                    } catch (...) {
+                        std::lock_guard lock(mutex);
+                        if (!failure) failure = std::current_exception();
                     }
-                } catch (...) {
-                    std::lock_guard lock(failureMutex);
-                    if (!failure) failure = std::current_exception();
-                    continue;
                 }
+            }
+        }
+        if (failure) std::rethrow_exception(failure);
+    }
 
-                const int rowOffset = ca * chunkSizeA;
-                const int colOffset = cb * chunkSizeB;
+    size_t sliceCount() const { return sliceCount_; }
+    size_t bytes() const { return bytes_; }
 
-                int validD = D;
-                int validH = H;
-                int validW = W;
+    // Whether a slice holds no surface.
+    bool empty(size_t slice) const
+    {
+        return std::ranges::none_of(blocks_, [&](const Block& block) { return block.occupied[slice] != 0; });
+    }
 
-                switch (direction) {
-                case NormalGridSliceDirection::XY:
-                    validD = std::min(D, std::max(0, volZ - sliceAxisChunkIndex * D));
-                    validH = std::min(H, std::max(0, volY - rowOffset));
-                    validW = std::min(W, std::max(0, volX - colOffset));
-                    detail::distributeChunk<NormalGridSliceDirection::XY>(
-                        scratch.data(), sourceChunkShape, validD, validH, validW,
-                        rowOffset, colOffset,
-                        std::span<const int>(sliceForLocal), targets,
-                        std::span<std::atomic<uint8_t>>(anyFlags), threshold);
-                    break;
-                case NormalGridSliceDirection::XZ:
-                    validD = std::min(D, std::max(0, volZ - rowOffset));
-                    validH = std::min(H, std::max(0, volY - sliceAxisChunkIndex * H));
-                    validW = std::min(W, std::max(0, volX - colOffset));
-                    detail::distributeChunk<NormalGridSliceDirection::XZ>(
-                        scratch.data(), sourceChunkShape, validD, validH, validW,
-                        rowOffset, colOffset,
-                        std::span<const int>(sliceForLocal), targets,
-                        std::span<std::atomic<uint8_t>>(anyFlags), threshold);
-                    break;
-                case NormalGridSliceDirection::YZ:
-                    validD = std::min(D, std::max(0, volZ - rowOffset));
-                    validH = std::min(H, std::max(0, volY - colOffset));
-                    validW = std::min(W, std::max(0, volX - sliceAxisChunkIndex * W));
-                    detail::distributeChunk<NormalGridSliceDirection::YZ>(
-                        scratch.data(), sourceChunkShape, validD, validH, validW,
-                        rowOffset, colOffset,
-                        std::span<const int>(sliceForLocal), targets,
-                        std::span<std::atomic<uint8_t>>(anyFlags), threshold);
-                    break;
+    // Writes `part` of a slice as contiguous rows: 255 surface, 0 background.
+    // `part` must contain all surface of the slice.
+    void draw(size_t slice, const cv::Rect& part, std::vector<uint8_t>& image) const
+    {
+        static const auto expand = [] {
+            std::array<std::array<uint8_t, 8>, 256> table{};
+            for (size_t value = 0; value < 256; ++value)
+                for (size_t bit = 0; bit < 8; ++bit)
+                    table[value][bit] = (value >> bit & 1) ? 255 : 0;
+            return table;
+        }();
+        const size_t width = static_cast<size_t>(part.width);
+        image.assign(width * static_cast<size_t>(part.height), 0);
+        for (const auto& block : blocks_) {
+            if (!block.occupied[slice]) continue;
+            const size_t rows = static_cast<size_t>(block.rect.height);
+            const size_t cols = static_cast<size_t>(block.rect.width);
+            const size_t rowBytes = (cols + 7) / 8;
+            const uint8_t* bits = block.bits.data() + slice * rows * rowBytes;
+            for (size_t r = 0; r < rows; ++r, bits += rowBytes) {
+                uint8_t* out = image.data() + (static_cast<size_t>(block.rect.y - part.y) + r) * width +
+                               static_cast<size_t>(block.rect.x - part.x);
+                for (size_t c = 0; c < cols; c += 8) {
+                    std::copy_n(expand[bits[c / 8]].data(), std::min<size_t>(8, cols - c), out + c);
                 }
             }
         }
     }
 
-    if (failure) std::rethrow_exception(failure);
+private:
+    struct Block {
+        cv::Rect rect;                  // pixels of the slice this chunk covers
+        std::vector<uint8_t> bits;      // slice, row, column bits; rows start on a byte
+        std::vector<uint8_t> occupied;  // per slice: any bit set
+    };
 
-    for (size_t i = 0; i < targets.size(); ++i) {
-        if (anyFlags[i].load(std::memory_order_relaxed) != 0) {
-            targets[i].anyNonZero = true;
+    // Drops slices beyond sliceCount_; false when no surface is left.
+    bool trim(Block& block) const
+    {
+        if (block.occupied.size() > sliceCount_) {
+            block.bits.resize(block.bits.size() / block.occupied.size() * sliceCount_);
+            block.bits.shrink_to_fit();
+            block.occupied.resize(sliceCount_);
+        }
+        return std::ranges::count(block.occupied, 0) < std::ssize(block.occupied);
+    }
+
+    static void pack(
+        const uint8_t* voxels, size_t sliceStride, size_t rowStride, size_t colStride,
+        std::span<const int> slices, uint8_t threshold,
+        std::vector<uint8_t>& columns, Block& block)
+    {
+        const size_t rows = static_cast<size_t>(block.rect.height);
+        const size_t cols = static_cast<size_t>(block.rect.width);
+        const size_t rowBytes = (cols + 7) / 8;
+        const size_t sliceBytes = rows * rowBytes;
+        block.bits.assign(slices.size() * sliceBytes, 0);
+        block.occupied.assign(slices.size(), 0);
+        if (colStride == 1) {
+            for (size_t s = 0; s < slices.size(); ++s) {
+                for (size_t r = 0; r < rows; ++r) {
+                    const uint8_t* in = voxels + static_cast<size_t>(slices[s]) * sliceStride + r * rowStride;
+                    uint8_t* out = block.bits.data() + s * sliceBytes + r * rowBytes;
+                    // Whole bytes apart from the rest: a fixed inner count is faster.
+                    for (size_t byte = 0; byte < cols / 8; ++byte) {
+                        uint8_t value = 0;
+                        for (size_t bit = 0; bit < 8; ++bit)
+                            value |= static_cast<uint8_t>((in[byte * 8 + bit] >= threshold) << bit);
+                        out[byte] = value;
+                    }
+                    for (size_t c = cols / 8 * 8; c < cols; ++c)
+                        out[c / 8] |= static_cast<uint8_t>((in[c] >= threshold) << (c % 8));
+                }
+            }
+        } else {
+            // YZ: slices are neighbours in memory, so gather one byte of every
+            // slice at a time instead of striding through the chunk per slice.
+            const size_t depth = colStride;
+            for (size_t r = 0; r < rows; ++r) {
+                for (size_t byte = 0; byte < rowBytes; ++byte) {
+                    columns.assign(depth, 0);
+                    for (size_t bit = 0; bit < std::min<size_t>(8, cols - byte * 8); ++bit) {
+                        const uint8_t* in = voxels + r * rowStride + (byte * 8 + bit) * colStride;
+                        for (size_t d = 0; d < depth; ++d)
+                            columns[d] |= static_cast<uint8_t>((in[d] >= threshold) << bit);
+                    }
+                    for (size_t s = 0; s < slices.size(); ++s)
+                        block.bits[s * sliceBytes + r * rowBytes + byte] = columns[static_cast<size_t>(slices[s])];
+                }
+            }
+        }
+        for (size_t s = 0; s < slices.size(); ++s) {
+            const auto slice = std::span(block.bits).subspan(s * sliceBytes, sliceBytes);
+            block.occupied[s] = std::ranges::any_of(slice, [](uint8_t value) { return value != 0; });
         }
     }
-}
+
+    std::vector<Block> blocks_;
+    size_t sliceCount_ = 0;
+    size_t bytes_ = 0;
+};
 
 }  // namespace vc::core::util

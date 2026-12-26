@@ -21,9 +21,10 @@
 #include <unordered_map>
 #include <bit>
 
-#include "vc/core/util/AnonymousPages.hpp"
-
 #include <omp.h>
+#if defined(__GLIBC__)
+#  include <malloc.h>
+#endif
 
 namespace {
 // On-disk GridStore format is big-endian; byte-swap on little-endian hosts
@@ -68,10 +69,10 @@ struct DirectionMetrics {
     size_t totalSize = 0;
     size_t totalSegments = 0;
     size_t totalBuckets = 0;
-    size_t chunkSizeTarget = 0;
+    size_t maxSlicesPerPass = 0;
+    size_t maxHeldBytes = 0;
     size_t sourceChunksTouched = 0;
     size_t bytesPerSlice = 0;
-    size_t estimatedBatchBytes = 0;
     size_t thinningCalls = 0;
     std::unordered_map<std::string, double> timingTotals;
     std::unordered_map<std::string, size_t> timingCounts;
@@ -92,7 +93,6 @@ struct RunMetrics {
     int ioThreads = 0;
     int numParts = 1;
     int partId = 0;
-    size_t cacheBudgetBytes = 0;
     size_t totalSlicesAllDirs = 0;
     size_t totalProcessedAllDirs = 0;
     size_t totalSkippedAllDirs = 0;
@@ -107,10 +107,7 @@ struct RunMetrics {
     std::vector<DirectionMetrics> directions;
 };
 
-enum class SliceTaskKind { Unsampled, Exists, Process };
-
 struct SliceTask {
-    SliceTaskKind kind = SliceTaskKind::Unsampled;
     size_t sliceIndex = 0;
     fs::path outPath;
     fs::path tmpPath;
@@ -137,62 +134,7 @@ struct ThreadSliceStats {
 struct ThreadScratch {
     vcr::thinning::Traces traces;
     vcr::thinning::Scratch thinning;
-};
-
-// Anonymous-mapped buffer (mmap MAP_ANONYMOUS / VirtualAlloc). The kernel
-// guarantees fresh pages read as zero, so the buffer is zero-initialised
-// without an eager memset/touch pass. Pages only become resident on first
-// write — for partly-populated slices the unwritten regions never cost a
-// page-fault or a physical page.
-struct AnonMmap {
-    AnonMmap() = default;
-    explicit AnonMmap(size_t bytes) : bytes_(bytes) {
-        if (bytes_ == 0) return;
-        try {
-            ptr_ = vc::pages::anonAlloc(bytes_);
-        } catch (...) {
-            ptr_ = nullptr;
-            bytes_ = 0;
-            throw;
-        }
-    }
-    AnonMmap(const AnonMmap&) = delete;
-    AnonMmap& operator=(const AnonMmap&) = delete;
-    AnonMmap(AnonMmap&& other) noexcept
-        : ptr_(other.ptr_), bytes_(other.bytes_)
-    {
-        other.ptr_ = nullptr;
-        other.bytes_ = 0;
-    }
-    AnonMmap& operator=(AnonMmap&& other) noexcept {
-        if (this != &other) {
-            reset();
-            ptr_ = other.ptr_;
-            bytes_ = other.bytes_;
-            other.ptr_ = nullptr;
-            other.bytes_ = 0;
-        }
-        return *this;
-    }
-    ~AnonMmap() { reset(); }
-    void reset() {
-        vc::pages::anonFree(ptr_, bytes_);
-        ptr_ = nullptr;
-        bytes_ = 0;
-    }
-    void* data() const { return ptr_; }
-    size_t bytes() const { return bytes_; }
-private:
-    void* ptr_ = nullptr;
-    size_t bytes_ = 0;
-};
-
-struct AssembledSlice {
-    SliceTask task;
-    size_t localSliceIndex = 0;
-    AnonMmap binaryBuffer;     // owns the mmap; lifetime ≥ binarySlice
-    cv::Mat binarySlice;       // non-owning view over binaryBuffer.data()
-    bool anyNonZero = false;
+    std::vector<uint8_t> image;
 };
 
 static const char* direction_name(SliceDirection dir) {
@@ -229,7 +171,6 @@ static void write_metrics_json(const fs::path& path, const RunMetrics& metrics) 
     out["io_threads"] = metrics.ioThreads;
     out["num_parts"] = metrics.numParts;
     out["part_id"] = metrics.partId;
-    out["cache_budget_bytes"] = metrics.cacheBudgetBytes;
     {
         Json arr = Json::array();
         for (auto v : metrics.levelShape) arr.push_back(static_cast<int64_t>(v));
@@ -257,10 +198,10 @@ static void write_metrics_json(const fs::path& path, const RunMetrics& metrics) 
         d["total_size"] = dir.totalSize;
         d["total_segments"] = dir.totalSegments;
         d["total_buckets"] = dir.totalBuckets;
-        d["chunk_size_target"] = dir.chunkSizeTarget;
+        d["max_slices_per_pass"] = dir.maxSlicesPerPass;
+        d["max_held_bytes"] = dir.maxHeldBytes;
         d["source_chunks_touched"] = dir.sourceChunksTouched;
         d["bytes_per_slice"] = dir.bytesPerSlice;
-        d["estimated_batch_bytes"] = dir.estimatedBatchBytes;
         d["timings"] = Json::object();
         for (const auto& [name, total] : dir.timingTotals) {
             Json t;
@@ -460,7 +401,8 @@ static void print_usage() {
               << "  --num-parts         Total shard count for distributed runs (default: 1)\n"
               << "  --part-id           This shard's index in [0, num-parts) (default: 0)\n"
               << "  --sparse-volume     Process every N-th slice, 1 = all (default: 1)\n"
-              << "  --chunk-budget-mib  Max chunk batch budget per direction (default: 512)\n"
+              << "  --chunk-budget-mib  Limit in MiB for the surface held at once; the slice images and the\n"
+              << "                      distance maps may each take as much again (default: 512)\n"
               << "  --io-threads        OMP team size for the chunk-read loop, 0 = OMP default (default: 0)\n"
               << "  --threshold         Voxels >= this uint8 value are surface; 1 = any non-zero voxel (default: 1)\n"
               << "  --preview-every     Write preview image every N written slices, 0 disables (default: 100)\n"
@@ -481,6 +423,11 @@ static void print_usage() {
 }
 
 int main(int argc, char* argv[]) {
+#if defined(__GLIBC__)
+    // Give freed chunk layers and slice images back at once. By default glibc
+    // raises this limit and keeps them in the arena of each thread.
+    ::mallopt(M_MMAP_THRESHOLD, 128 * 1024);
+#endif
     std::setvbuf(stdout, nullptr, _IOLBF, 0);
     std::setvbuf(stderr, nullptr, _IOLBF, 0);
 
@@ -538,7 +485,7 @@ int main(int argc, char* argv[]) {
             ("num-parts", po::value<int>()->default_value(1), "Total shard count (split source chunks per direction)")
             ("part-id", po::value<int>()->default_value(0), "Index of this shard in [0, num-parts)")
             ("sparse-volume", po::value<int>()->default_value(1), "Process every N-th slice (1 = all slices)")
-            ("chunk-budget-mib", po::value<size_t>()->default_value(512), "Maximum chunk batch budget in MiB")
+            ("chunk-budget-mib", po::value<size_t>()->default_value(512), "Limit in MiB for the surface held at once; the slice images and the distance maps may each take as much again")
             ("io-threads", po::value<int>()->default_value(0), "OMP team size for the chunk-read loop (0 = OMP default; raise above core count when IO-bound)")
             ("threshold", po::value<int>()->default_value(1), "Voxels >= this uint8 value count as surface (1 = any non-zero voxel, the default; e.g. 51 = p >= 0.2 on an 8-bit probability map)")
             ("preview-every", po::value<int>()->default_value(100), "Write preview image every N written slices, 0 disables")
@@ -1312,20 +1259,6 @@ void run_generate(const po::variables_map& vm) {
     int num_threads = omp_get_max_threads();
     if (num_threads == 0) num_threads = 1;
 
-    size_t max_estimated_batch_bytes = 0;
-    for (SliceDirection dir : directions_to_run) {
-        const auto batch_plan = vc::core::util::planNormalGridBatch(
-            shape,
-            source_chunk_shape,
-            to_normal_grid_direction(dir),
-            chunk_budget_mib,
-            dtype_size);
-        max_estimated_batch_bytes = std::max(max_estimated_batch_bytes, batch_plan.estimatedBatchBytes);
-    }
-    const size_t cache_budget_bytes = std::min<size_t>(
-        256ull * 1024ull * 1024ull,
-        std::max<size_t>(64ull * 1024ull * 1024ull, max_estimated_batch_bytes / 2));
-
     struct DirectionShardPlan {
         SliceDirection dir;
         std::vector<vc::core::util::NormalGridSampledChunkPlan> chunkPlans;
@@ -1374,18 +1307,12 @@ void run_generate(const po::variables_map& vm) {
     run_metrics.ioThreads = io_threads;
     run_metrics.numParts = num_parts;
     run_metrics.partId = part_id;
-    run_metrics.cacheBudgetBytes = cache_budget_bytes;
     run_metrics.levelShape = shape;
     run_metrics.totalSlicesAllDirs = 0;
     run_metrics.totalUnsampledAllDirs = 0;
     for (const auto& dp : direction_plans) {
         run_metrics.totalSlicesAllDirs += dp.shardSliceTotal;
         run_metrics.totalUnsampledAllDirs += (dp.shardSliceTotal - dp.shardSampledTotal);
-    }
-
-    std::vector<ThreadScratch> thread_scratch(static_cast<size_t>(num_threads));
-    for (auto& scratch : thread_scratch) {
-        scratch.traces.reserve(256);
     }
 
     // Run-level rate state. We report the rate over the most recent reporting
@@ -1405,16 +1332,7 @@ void run_generate(const po::variables_map& vm) {
         const size_t num_slices = dir_plan.shardSliceTotal;
         dir_metrics.numSlices = num_slices;
 
-        const auto batch_plan = vc::core::util::planNormalGridBatch(
-            shape,
-            source_chunk_shape,
-            to_normal_grid_direction(dir),
-            chunk_budget_mib,
-            dtype_size);
-        const size_t chunk_size_tgt = std::max<size_t>(1, batch_plan.chunkSizeTarget);
-        dir_metrics.chunkSizeTarget = chunk_size_tgt;
-        dir_metrics.bytesPerSlice = batch_plan.bytesPerSlice;
-        dir_metrics.estimatedBatchBytes = batch_plan.estimatedBatchBytes;
+        const size_t chunk_budget_bytes = chunk_budget_mib * 1024ull * 1024ull;
         const auto& sampled_chunk_plans = dir_plan.chunkPlans;
         const size_t sampled_slices_total = dir_plan.shardSampledTotal;
         dir_metrics.sampledSlices = sampled_slices_total;
@@ -1438,25 +1356,20 @@ void run_generate(const po::variables_map& vm) {
         const cv::Size slice_size = vc::core::util::normalGridSliceSize(
             shape,
             to_normal_grid_direction(dir));
+        const cv::Rect whole_slice(cv::Point(0, 0), slice_size);
+        dir_metrics.bytesPerSlice = static_cast<size_t>(slice_size.width) * static_cast<size_t>(slice_size.height);
         const size_t chunk_count_z = (shape[0] + source_chunk_shape[0] - 1) / source_chunk_shape[0];
         const size_t chunk_count_y = (shape[1] + source_chunk_shape[1] - 1) / source_chunk_shape[1];
         const size_t chunk_count_x = (shape[2] + source_chunk_shape[2] - 1) / source_chunk_shape[2];
 
-        const size_t slice_axis_chunk_depth = source_chunk_shape[
-            vc::core::util::normalGridSliceAxis(to_normal_grid_direction(dir))];
         const double bytes_per_slice_mib =
-            static_cast<double>(batch_plan.bytesPerSlice) / (1024.0 * 1024.0);
-        const double estimated_batch_mib =
-            static_cast<double>(batch_plan.estimatedBatchBytes) / (1024.0 * 1024.0);
+            static_cast<double>(dir_metrics.bytesPerSlice) / (1024.0 * 1024.0);
         std::cout << "Direction " << dir_metrics.direction << " starting: "
                   << sampled_chunk_plans.size() << " source chunks, "
                   << sampled_slices_total << " sampled slices to process."
-                  << " batch_size=" << chunk_size_tgt << "/" << slice_axis_chunk_depth
-                  << " (slices per slab read)"
                   << " bytes_per_slice=" << std::fixed << std::setprecision(1)
                   << bytes_per_slice_mib << "MiB"
-                  << " budget_used=" << estimated_batch_mib << "/"
-                  << chunk_budget_mib << "MiB"
+                  << " budget=" << chunk_budget_mib << "MiB"
                   << std::endl;
 
         size_t chunk_index = 0;
@@ -1467,132 +1380,92 @@ void run_generate(const po::variables_map& vm) {
                       << " (sourceChunkIndex=" << source_chunk_plan.sourceChunkIndex
                       << ", " << source_chunk_plan.sampledSlices.size() << " sampled slices)"
                       << std::endl;
-            for (size_t batch_start = 0;
-                 batch_start < source_chunk_plan.sampledSlices.size();
-                 batch_start += chunk_size_tgt) {
-                const size_t batch_end = std::min(
-                    batch_start + chunk_size_tgt,
-                    source_chunk_plan.sampledSlices.size());
-                const size_t batch_size = batch_end - batch_start;
+            const size_t layer_slices = source_chunk_plan.sampledSlices.size();
+            std::vector<SliceTask> tasks;
+            std::vector<int> local_slices;
+            const auto prep_start = std::chrono::steady_clock::now();
+            for (const auto& sampled : source_chunk_plan.sampledSlices) {
+                SliceTask task;
+                task.sliceIndex = sampled.sliceIndex;
 
-                std::vector<SliceTask> tasks(batch_size);
-                std::vector<AssembledSlice> assembled_slices;
-                assembled_slices.reserve(batch_size);
-                size_t batch_existing = 0;
+                char filename[256];
+                snprintf(filename, sizeof(filename), "%06zu.grid", sampled.sliceIndex);
+                task.outPath = output_fs_path / dir_metrics.direction / filename;
+                task.tmpPath = fs::path(task.outPath.string() + ".tmp");
 
-                const auto prep_start = std::chrono::steady_clock::now();
-                for (size_t batch_index = 0; batch_index < batch_size; ++batch_index) {
-                    const auto& sampled =
-                        source_chunk_plan.sampledSlices[batch_start + batch_index];
-                    auto& task = tasks[batch_index];
-                    task.sliceIndex = sampled.sliceIndex;
+                char preview_filename[256];
+                snprintf(preview_filename, sizeof(preview_filename), "%06zu.jpg", sampled.sliceIndex);
+                task.previewPath = output_fs_path / (dir_metrics.direction + "_img") / preview_filename;
 
-                    char filename[256];
-                    snprintf(filename, sizeof(filename), "%06zu.grid", sampled.sliceIndex);
-                    task.outPath = output_fs_path / dir_metrics.direction / filename;
-                    task.tmpPath = fs::path(task.outPath.string() + ".tmp");
-
-                    char preview_filename[256];
-                    snprintf(preview_filename, sizeof(preview_filename), "%06zu.jpg", sampled.sliceIndex);
-                    task.previewPath = output_fs_path / (dir_metrics.direction + "_img") / preview_filename;
-
-                    if (fs::exists(task.outPath)) {
-                        task.kind = SliceTaskKind::Exists;
-                        ++batch_existing;
-                        if (debug_per_slice) {
-                            const auto p = take_progress(
-                                slice_done_counter, start_time, slice_progress_total);
-                            log_slice_existing(dir_metrics.direction, task.sliceIndex, p);
-                        }
-                        continue;
-                    }
-
-                    task.kind = SliceTaskKind::Process;
-                    auto& assembled = assembled_slices.emplace_back();
-                    assembled.task = task;
-                    assembled.localSliceIndex = sampled.localSliceIndex;
-                    const size_t slice_bytes = static_cast<size_t>(slice_size.width) *
-                                               static_cast<size_t>(slice_size.height);
-                    assembled.binaryBuffer = AnonMmap(slice_bytes);
-                    assembled.binarySlice = cv::Mat(slice_size, CV_8U,
-                                                    assembled.binaryBuffer.data());
-                }
-                const double prep_seconds = seconds_since(prep_start);
-
-                if (debug_per_slice) {
-                    log_batch(dir_metrics.direction, chunk_index,
-                              sampled_chunk_plans.size(), batch_size, batch_existing,
-                              assembled_slices.size(), prep_seconds,
-                              seconds_since(start_time));
-                }
-
-                if (!assembled_slices.empty()) {
-                    std::vector<vc::core::util::BinarySliceTarget> targets;
-                    targets.reserve(assembled_slices.size());
-                    for (auto& assembled : assembled_slices) {
-                        targets.push_back(vc::core::util::BinarySliceTarget{
-                            &assembled.binarySlice,
-                            static_cast<int>(assembled.localSliceIndex),
-                            false});
-                    }
-
-                    const std::array<int, 3> volume_shape_i = {
-                        static_cast<int>(shape[0]),
-                        static_cast<int>(shape[1]),
-                        static_cast<int>(shape[2]),
-                    };
-                    const std::array<int, 3> source_chunk_shape_i = {
-                        static_cast<int>(source_chunk_shape[0]),
-                        static_cast<int>(source_chunk_shape[1]),
-                        static_cast<int>(source_chunk_shape[2]),
-                    };
-
-                    const auto read_start = std::chrono::steady_clock::now();
-                    vc::core::util::fillBinarySliceBatchFromArray(
-                        input_array,
-                        to_normal_grid_direction(dir),
-                        static_cast<int>(source_chunk_plan.sourceChunkIndex),
-                        volume_shape_i,
-                        source_chunk_shape_i,
-                        std::span<vc::core::util::BinarySliceTarget>(targets),
-                        io_threads,
-                        static_cast<uint8_t>(threshold));
-                    const double read_seconds = seconds_since(read_start);
-                    record_timing(dir_metrics, "read_chunk", read_seconds);
-
-                    for (size_t i = 0; i < targets.size(); ++i) {
-                        assembled_slices[i].anyNonZero = targets[i].anyNonZero;
-                    }
-
+                if (fs::exists(task.outPath)) {
                     if (debug_per_slice) {
-                        log_chunk_io(dir_metrics.direction, chunk_index,
-                                     sampled_chunk_plans.size(),
-                                     source_chunk_plan.sourceChunkIndex,
-                                     assembled_slices.size(),
-                                     read_seconds,
-                                     seconds_since(start_time));
+                        const auto p = take_progress(
+                            slice_done_counter, start_time, slice_progress_total);
+                        log_slice_existing(dir_metrics.direction, task.sliceIndex, p);
                     }
+                    continue;
+                }
+                tasks.push_back(std::move(task));
+                local_slices.push_back(static_cast<int>(sampled.localSliceIndex));
+            }
+            const size_t layer_existing = layer_slices - tasks.size();
+            processed += layer_existing;
+            skipped_existing += layer_existing;
+            run_metrics.totalProcessedAllDirs += layer_existing;
+            run_metrics.totalSkippedAllDirs += layer_existing;
+            if (debug_per_slice) {
+                log_batch(dir_metrics.direction, chunk_index,
+                          sampled_chunk_plans.size(), layer_slices, layer_existing,
+                          tasks.size(), seconds_since(prep_start),
+                          seconds_since(start_time));
+            }
+
+            // One pass per source chunk layer, or several when its surface does
+            // not fit the budget.
+            for (size_t pass_start = 0, pass_size = 0; pass_start < tasks.size(); pass_start += pass_size) {
+                const auto read_start = std::chrono::steady_clock::now();
+                const vc::core::util::BinaryChunkLayer layer(
+                    input_array,
+                    to_normal_grid_direction(dir),
+                    source_chunk_plan.sourceChunkIndex,
+                    std::span<const int>(local_slices).subspan(pass_start),
+                    chunk_budget_bytes,
+                    io_threads,
+                    static_cast<uint8_t>(threshold));
+                const double read_seconds = seconds_since(read_start);
+                record_timing(dir_metrics, "read_chunk", read_seconds);
+                pass_size = layer.sliceCount();
+                dir_metrics.maxSlicesPerPass = std::max(dir_metrics.maxSlicesPerPass, pass_size);
+                dir_metrics.maxHeldBytes = std::max(dir_metrics.maxHeldBytes, layer.bytes());
+                if (debug_per_slice) {
+                    log_chunk_io(dir_metrics.direction, chunk_index,
+                                 sampled_chunk_plans.size(),
+                                 source_chunk_plan.sourceChunkIndex,
+                                 pass_size,
+                                 read_seconds,
+                                 seconds_since(start_time));
                 }
 
                 std::vector<ThreadSliceStats> thread_stats(static_cast<size_t>(num_threads));
 
-                // Each worker retains image and path scratch buffers. Cap the
-                // team to the batch so idle workers do not accumulate large
-                // per-slice allocations across successive batches.
-                const int slice_team_threads = std::max<int>(
-                    1,
-                    std::min<int>(num_threads,
-                                  static_cast<int>(assembled_slices.size())));
+                // Each worker has a slice image and a distance map. Cap the team so
+                // that each kind stays within the budget, and free them with the
+                // pass.
+                const int slice_team_threads = static_cast<int>(std::clamp<size_t>(
+                    std::min(pass_size, chunk_budget_bytes / dir_metrics.bytesPerSlice),
+                    1, static_cast<size_t>(num_threads)));
+
+                std::vector<ThreadScratch> thread_scratch(static_cast<size_t>(slice_team_threads));
+                std::vector<uint8_t> preview;  // one full slice, shared
 
                 #pragma omp parallel for schedule(dynamic) num_threads(slice_team_threads)
-                for (size_t batch_index = 0; batch_index < assembled_slices.size(); ++batch_index) {
+                for (size_t i = 0; i < pass_size; ++i) {
                     const int tid = omp_get_thread_num();
                     ThreadSliceStats& local_stats = thread_stats[static_cast<size_t>(tid)];
                     ThreadScratch& scratch = thread_scratch[static_cast<size_t>(tid)];
-                    const auto& assembled = assembled_slices[batch_index];
-                    const SliceTask& task = assembled.task;
+                    const SliceTask& task = tasks[pass_start + i];
 
-                    if (!assembled.anyNonZero) {
+                    if (layer.empty(i)) {
                         std::ofstream ofs(task.outPath);
                         ++local_stats.emptyBinary;
                         ++local_stats.processed;
@@ -1601,7 +1474,7 @@ void run_generate(const po::variables_map& vm) {
                                 slice_done_counter, start_time, slice_progress_total);
                             log_slice_empty_binary(dir_metrics.direction,
                                 task.sliceIndex, tid, p,
-                                assembled.binarySlice.cols, assembled.binarySlice.rows);
+                                slice_size.width, slice_size.height);
                         }
                         continue;
                     }
@@ -1609,10 +1482,11 @@ void run_generate(const po::variables_map& vm) {
                     scratch.traces.clear();
                     const auto thinning_start = std::chrono::steady_clock::now();
                     vcr::thinning::Stats thinning_stats;
-                    vcr::thinning::trace(assembled.binarySlice.data, assembled.binarySlice.rows,
-                        assembled.binarySlice.cols, nullptr, &scratch.traces, scratch.thinning,
-                        &thinning_stats, prune_params, vcr::thinning::Backend::Cpu,
-                        assembled.binarySlice.step);
+                    // The image doubles as the visited map.
+                    layer.draw(i, whole_slice, scratch.image);
+                    vcr::thinning::trace(scratch.image.data(), slice_size.height, slice_size.width,
+                        scratch.image.data(), &scratch.traces, scratch.thinning,
+                        &thinning_stats, prune_params);
                     const double thinning_seconds = seconds_since(thinning_start);
                     record_timing(local_stats, "thinning", thinning_seconds);
                     local_stats.thinningStats.accumulate(thinning_stats);
@@ -1632,7 +1506,7 @@ void run_generate(const po::variables_map& vm) {
                     }
 
                     vc::core::util::GridStore grid_store(
-                        cv::Rect(0, 0, assembled.binarySlice.cols, assembled.binarySlice.rows),
+                        whole_slice,
                         grid_step);
 
                     const auto populate_start = std::chrono::steady_clock::now();
@@ -1651,7 +1525,12 @@ void run_generate(const po::variables_map& vm) {
                     const size_t written_index = written_counter.fetch_add(1, std::memory_order_relaxed) + 1;
                     if (preview_every > 0 && (written_index % static_cast<size_t>(preview_every)) == 0) {
                         const auto preview_start = std::chrono::steady_clock::now();
-                        vcr::sources::writeImage(task.previewPath, vc::core::util::imageBuffer(assembled.binarySlice).view());
+                        #pragma omp critical(preview_image)
+                        {
+                            layer.draw(i, whole_slice, preview);
+                            vcr::sources::writeImage(task.previewPath, vc::core::util::imageBuffer(
+                                cv::Mat(slice_size, CV_8U, preview.data())).view());
+                        }
                         record_timing(local_stats, "preview_image", seconds_since(preview_start));
                         ++local_stats.previewWrites;
                     }
@@ -1673,10 +1552,7 @@ void run_generate(const po::variables_map& vm) {
                     }
                 }
 
-                processed += batch_existing;
-                skipped_existing += batch_existing;
-                run_metrics.totalProcessedAllDirs += batch_size;
-                run_metrics.totalSkippedAllDirs += batch_existing;
+                run_metrics.totalProcessedAllDirs += pass_size;
 
                 for (const auto& local_stats : thread_stats) {
                     processed += local_stats.processed;
