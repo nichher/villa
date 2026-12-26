@@ -1446,13 +1446,22 @@ void run_generate(const po::variables_map& vm) {
                                  seconds_since(start_time));
                 }
 
+                std::vector<cv::Rect> parts(pass_size);
+                size_t max_part_bytes = 1;
+                for (size_t i = 0; i < pass_size; ++i) {
+                    parts[i] = layer.occupied(i);
+                    max_part_bytes = std::max(
+                        max_part_bytes,
+                        static_cast<size_t>(parts[i].width) * static_cast<size_t>(parts[i].height));
+                }
+
                 std::vector<ThreadSliceStats> thread_stats(static_cast<size_t>(num_threads));
 
                 // Each worker has a slice image and a distance map. Cap the team so
                 // that each kind stays within the budget, and free them with the
-                // pass.
+                // pass: later passes may use fewer workers on larger slices.
                 const int slice_team_threads = static_cast<int>(std::clamp<size_t>(
-                    std::min(pass_size, chunk_budget_bytes / dir_metrics.bytesPerSlice),
+                    std::min(pass_size, chunk_budget_bytes / max_part_bytes),
                     1, static_cast<size_t>(num_threads)));
 
                 std::vector<ThreadScratch> thread_scratch(static_cast<size_t>(slice_team_threads));
@@ -1464,8 +1473,9 @@ void run_generate(const po::variables_map& vm) {
                     ThreadSliceStats& local_stats = thread_stats[static_cast<size_t>(tid)];
                     ThreadScratch& scratch = thread_scratch[static_cast<size_t>(tid)];
                     const SliceTask& task = tasks[pass_start + i];
+                    const cv::Rect& part = parts[i];
 
-                    if (layer.empty(i)) {
+                    if (part.empty()) {
                         std::ofstream ofs(task.outPath);
                         ++local_stats.emptyBinary;
                         ++local_stats.processed;
@@ -1483,10 +1493,16 @@ void run_generate(const po::variables_map& vm) {
                     const auto thinning_start = std::chrono::steady_clock::now();
                     vcr::thinning::Stats thinning_stats;
                     // The image doubles as the visited map.
-                    layer.draw(i, whole_slice, scratch.image);
-                    vcr::thinning::trace(scratch.image.data(), slice_size.height, slice_size.width,
+                    layer.draw(i, part, scratch.image);
+                    vcr::thinning::trace(scratch.image.data(), part.height, part.width,
                         scratch.image.data(), &scratch.traces, scratch.thinning,
                         &thinning_stats, prune_params);
+                    for (auto& trace : scratch.traces) {
+                        for (auto& point : trace) {
+                            point.x += part.x;
+                            point.y += part.y;
+                        }
+                    }
                     const double thinning_seconds = seconds_since(thinning_start);
                     record_timing(local_stats, "thinning", thinning_seconds);
                     local_stats.thinningStats.accumulate(thinning_stats);

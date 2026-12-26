@@ -4,8 +4,10 @@
 #include <array>
 #include <filesystem>
 #include <fstream>
+#include <numeric>
 #include <random>
 #include <opencv2/core.hpp>
+#include <vc_reader/thinning.hpp>
 #include "vc_reader/zarr_write.hpp"
 
 using namespace vc::core::util;
@@ -61,7 +63,7 @@ TEST_CASE("Native normal-grid assembly covers sparse edges and parallel read err
     // A corrupt chunk is noted and skipped: it reads as fill.
     auto reopened = vcr::zarr::openArray(path.string(), {});
     const BinaryChunkLayer broken(reopened, NormalGridSliceDirection::XY, 1, first, kNoLimit, 2);
-    CHECK(broken.empty(0));
+    CHECK(broken.occupied(0).empty());
     CHECK(reopened.array->stats().corrupt == 1);
     writer.setFillValue(1);
     auto nonzero = vcr::zarr::openArray(path.string(), {});
@@ -121,6 +123,42 @@ TEST_CASE("Any memory budget yields the slices of the volume")
             }
             if (budget == kNoLimit) CHECK(passes == 1);
             if (budget == 0) CHECK(passes == slices.size());
+        }
+    }
+}
+
+TEST_CASE("Tracing the occupied part equals tracing the full slice")
+{
+    // Surface up to every edge of the middle chunk, and to the volume edge.
+    for (const std::int64_t column : {1, 2}) {
+        TempDirectory root;
+        const auto path = root.path / "volume";
+        auto writer = createArray(path, {16, 48, 48}, {16, 16, 16});
+        std::vector<std::uint8_t> bytes(16 * 16 * 16);
+        std::mt19937 random(11);
+        for (size_t i = 0; i < bytes.size(); ++i) bytes[i] = random() % 5 != 0;
+        writer.writeChunk({0, 1, column}, bytes.data(), bytes.size());
+        auto source = vcr::zarr::openArray(path.string(), {});
+        std::vector<int> slices(16);
+        std::iota(slices.begin(), slices.end(), 0);
+        const BinaryChunkLayer layer(source, NormalGridSliceDirection::XY, 0, slices, kNoLimit);
+        for (size_t slice = 0; slice < slices.size(); ++slice) {
+            const auto traces = [&](const cv::Rect& part) {
+                std::vector<std::uint8_t> image;
+                layer.draw(slice, part, image);
+                vcr::thinning::Traces result;
+                vcr::thinning::Scratch scratch;
+                vcr::thinning::trace(image.data(), part.height, part.width, image.data(), &result, scratch);
+                for (auto& trace : result)
+                    for (auto& point : trace) { point.x += part.x; point.y += part.y; }
+                return result;
+            };
+            const cv::Rect part = layer.occupied(slice);
+            // The chunk and one pixel around it, as far as the slice goes.
+            CHECK(part == cv::Rect(static_cast<int>(column) * 16 - 1, 15, column == 1 ? 18 : 17, 18));
+            const auto cropped = traces(part);
+            CHECK_FALSE(cropped.empty());
+            CHECK(cropped == traces(cv::Rect(0, 0, 48, 48)));
         }
     }
 }

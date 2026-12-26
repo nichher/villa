@@ -157,6 +157,7 @@ public:
                 throw std::runtime_error("BinaryChunkLayer: local slice out of range");
             }
         }
+        size_ = cv::Size(static_cast<int>(extent(colAxis)), static_cast<int>(extent(rowAxis)));
         const int chunkRows = static_cast<int>((extent(rowAxis) + chunk(rowAxis) - 1) / chunk(rowAxis));
         const int chunkCols = static_cast<int>((extent(colAxis) + chunk(colAxis) - 1) / chunk(colAxis));
         const std::array<size_t, 3> stride = {chunk(1) * chunk(2), chunk(2), 1};
@@ -220,14 +221,22 @@ public:
     size_t sliceCount() const { return sliceCount_; }
     size_t bytes() const { return bytes_; }
 
-    // Whether a slice holds no surface.
-    bool empty(size_t slice) const
+    // The part of a slice that holds surface, in whole chunks, plus a margin of
+    // one background pixel where the slice goes on. The margin keeps distances
+    // and traces inside the part equal to those of the full slice.
+    cv::Rect occupied(size_t slice) const
     {
-        return std::ranges::none_of(blocks_, [&](const Block& block) { return block.occupied[slice] != 0; });
+        cv::Rect part;
+        for (const auto& block : blocks_) {
+            if (block.occupied[slice]) part |= block.rect;
+        }
+        if (part.empty()) return {};
+        return cv::Rect(part.x - 1, part.y - 1, part.width + 2, part.height + 2) &
+               cv::Rect(0, 0, size_.width, size_.height);
     }
 
     // Writes `part` of a slice as contiguous rows: 255 surface, 0 background.
-    // `part` must contain all surface of the slice.
+    // `part` must contain occupied(slice).
     void draw(size_t slice, const cv::Rect& part, std::vector<uint8_t>& image) const
     {
         static const auto expand = [] {
@@ -323,6 +332,7 @@ private:
         }
     }
 
+    cv::Size size_;
     std::vector<Block> blocks_;
     size_t sliceCount_ = 0;
     size_t bytes_ = 0;
