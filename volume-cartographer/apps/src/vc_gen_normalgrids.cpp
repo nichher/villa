@@ -1457,8 +1457,9 @@ void run_generate(const po::variables_map& vm) {
 
                 std::vector<ThreadSliceStats> thread_stats(static_cast<size_t>(num_threads));
 
-                // Each worker has a slice image and a distance map. Cap the team so
-                // that each kind stays within the budget, and free them with the
+                // Each worker has a slice image, a distance map and a bit map of visited
+                // pixels (an eighth of an image). Cap the team so that each kind stays
+                // within the budget, and free them with the
                 // pass: later passes may use fewer workers on larger slices.
                 const int slice_team_threads = static_cast<int>(std::clamp<size_t>(
                     std::min(pass_size, chunk_budget_bytes / max_part_bytes),

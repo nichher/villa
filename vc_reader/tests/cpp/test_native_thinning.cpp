@@ -110,6 +110,33 @@ void verify(bool gpu) {
 #endif
         trace(input.data(),h,w,out.data(),&paths,scratch,nullptr,{100000});CHECK(paths.empty());CHECK(std::all_of(out.begin(),out.begin()+n,[](auto v){return v==0;}));
     }
+    // Rows longer than a machine word and than a seed block, bands of every thickness, runs that start
+    // at a border or exceed 255: distance against plain scans, then traces, images and counters
+    // against fixed results.
+    std::uint64_t digest=1469598103934665603ull;
+    const auto mix=[&](std::uint64_t v){digest=(digest^v)*1099511628211ull;};
+    for(int trial=0;trial<24;++trial) {
+        const std::size_t h=1+random()%60,w=trial%4?200+random()%500:1+random()%20,n=h*w;
+        const unsigned period=3+random()%40,thick=1+random()%period,slope=random()%5;
+        std::vector<std::uint8_t> mask(n),out(n),ref(n);
+        for(std::size_t y=0;y<h;++y)for(std::size_t x=0;x<w;++x)mask[y*w+x]=((x+slope*y)%period<thick)!=(random()%97==0)?255:0;
+        if(trial%3==0)for(std::size_t y=0;y<h/2;++y)std::fill_n(mask.begin()+y*w,w-w/8,std::uint8_t(1+random()%255));
+        for(std::size_t i=0;i<n;++i)ref[i]=mask[i]?255:0;
+        const auto relax=[&](std::size_t i,std::size_t j){ref[i]=std::uint8_t(std::min<unsigned>(ref[i],ref[j]+(ref[j]!=255)));};
+        for(std::size_t i=1;i<n;++i)if(i%w)relax(i,i-1);
+        for(std::size_t i=n-1;i-->0;)if((i+1)%w)relax(i,i+1);
+        for(std::size_t i=w;i<n;++i)relax(i,i-w);
+        for(std::size_t i=n-w;i-->0;)relax(i,i+w);
+        vcr::distance::manhattan(mask.data(),out.data(),{h,w});CHECK(out==ref);
+        for(double length:{0.,6.}) {
+            Scratch scratch;Traces paths;Stats stats;
+            trace(mask.data(),h,w,out.data(),&paths,scratch,&stats,{length});
+            for(auto v:out)mix(v);
+            for(const auto& path:paths){mix(path.size());for(auto p:path){mix(std::uint64_t(p.x));mix(std::uint64_t(p.y));}}
+            for(auto v:{stats.seedCount,stats.traceCount,stats.traceSteps,stats.candidateEvaluations,stats.tracesPruned,stats.tracesKept})mix(v);
+        }
+    }
+    CHECK(digest==3455085804887864465ull);
     Traces paths{{{0,0}},{{0,0},{3,4}},{{0,0},{1,0}}};Stats stats;
     prune(paths,{5},&stats);CHECK(paths.size()==1 && stats.tracesPruned==2 && stats.tracesKept==1);
     Stats sum;sum.accumulate(stats);sum.accumulate(stats);CHECK(sum.tracesPruned==4);
