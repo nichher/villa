@@ -71,6 +71,33 @@ def test_only_the_listed_tiles_are_computed(device):
             vc_tomography.backproject(sino, angles, tiles=bad, **kw)
 
 
+@pytest.mark.parametrize("fan", [False, True])
+@pytest.mark.parametrize("interp", range(5))
+def test_cpu_pixels_do_not_depend_on_their_block(interp, fan):
+    """The CPU sums blocks of pixels, by a faster loop where every tap lies on the detector. A block that hangs over the
+    detector's end takes the checked loop, its pixels one by one mostly the faster one: the values are the same bits.
+    (Angle 0 and the whole-numbered axis put samples exactly on detector columns.)"""
+    rng = np.random.default_rng(3)
+    sino = rng.standard_normal((90, 150)).astype(np.float32)
+    angles = np.append(rng.uniform(-7, 7, 88), [0, np.pi / 2]).astype(np.float32)
+    kw = dict(rot_center=74.0, scale=0.7, center=75.0, interp=interp, u_scale=1.0, device="cpu")
+    if fan:
+        kw["fan"] = list(rng.uniform(-0.02, 0.02, 150))
+    n = 150
+    full = vc_tomography.backproject(sino, angles, n, n, **kw)
+    for x0 in range(0, n, 7):
+        column = vc_tomography.backproject(sino, angles, n, 1, x0=x0, **kw)
+        np.testing.assert_array_equal(column[:, 0], full[:, x0])
+    assert np.count_nonzero(full) == full.size
+
+
+def test_cpu_fan_with_an_entry_that_is_not_finite():
+    sino, angles = np.ones((20, 100), np.float32), np.linspace(0, 3, 20, dtype=np.float32)
+    fan = [0.0] * 100
+    fan[50] = float("nan")
+    img = vc_tomography.backproject(sino, angles, 64, 64, rot_center=50.0, fan=fan, device="cpu")
+    assert np.isfinite(img).all()
+
 # ---------------------------------------------------------------- a diverging beam (BackprojectParams::fan)
 
 def blobs_sinogram(points, sigma, n, angles, rot, fan):
