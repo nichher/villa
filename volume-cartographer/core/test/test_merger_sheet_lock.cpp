@@ -360,7 +360,7 @@ TEST_CASE("merger sheet lock prevents Y-junction sheet jump while disabled prese
         }
     }
 
-    auto run_case = [&](bool enable_ml, int rng_seed = 42) -> std::unique_ptr<QuadSurface> {
+    auto run_case = [&](bool enable_ml, int rng_seed = 42, const char* local_solver = "ceres") -> std::unique_ptr<QuadSurface> {
         set_env_var("VC_GROWPATCH_RNG_SEED", std::to_string(rng_seed).c_str());
         QuadSurface seed_copy(seed_pts.clone(), {1.0f / 16.0f, 1.0f / 16.0f});
         nlohmann::json params = {
@@ -386,7 +386,8 @@ TEST_CASE("merger sheet lock prevents Y-junction sheet jump while disabled prese
             {"merger_extrap_weight", 0.6},
             {"merger_ct_gap_enable", true},
             {"merger_ct_sheet_min", 100.0},
-            {"merger_ct_gap_drop", 40.0}
+            {"merger_ct_gap_drop", 40.0},
+            {"local_solver", local_solver}
         };
         return std::unique_ptr<QuadSurface>(
             tracer(arr_ref, 1.0f, cv::Vec3f(60, 128, 60), params, 9.362f, &seed_copy));
@@ -419,6 +420,16 @@ TEST_CASE("merger sheet lock prevents Y-junction sheet jump while disabled prese
     // Regression across additional seeds that previously triggered sheet jumps
     for (int extra_seed : {0, 2, 10, 69}) {
         auto ms = run_case(true, extra_seed);
+        YJunctionStats st = eval_y_junction(ms.get());
+        REQUIRE(st.past_merger >= 10);
+        CHECK(static_cast<double>(st.on_sheet_a) / static_cast<double>(st.past_merger) >= 0.98);
+        CHECK(st.on_sheet_b == 0);
+        CHECK(std::abs(st.mean_z_past - 60.0) < 1.0);
+    }
+
+    // The same with the direct local solver
+    for (int seed : {42, 0, 2, 10, 69}) {
+        auto ms = run_case(true, seed, "direct");
         YJunctionStats st = eval_y_junction(ms.get());
         REQUIRE(st.past_merger >= 10);
         CHECK(static_cast<double>(st.on_sheet_a) / static_cast<double>(st.past_merger) >= 0.98);

@@ -80,7 +80,18 @@ TEST_CASE("normal terms and their derivatives equal those of NormalConstraintPla
     Grids grids;
     ls::Tiles tiles;
     tiles.beginSolve(grids.volume.get());
-    const ls::Grid grid = grids.grid(tiles);
+    ls::Grid grid = grids.grid(tiles);
+    // With the merger lock: its default limits, as GrowPatch passes them.
+    bool lock = false;
+    SUBCASE("plain") {}
+    SUBCASE("merger lock")
+    {
+        lock = true;
+        grid.snap_range = 4.0;
+        grid.snap_trigger = 2.0;
+        grid.turn_cos = std::cos(22.0 * 3.14159265358979323846 / 180.0);
+        grid.coast = true;
+    }
     std::mt19937 rng(1);
     std::normal_distribution<double> noise;
     int nonzero = 0, differ = 0;
@@ -93,7 +104,8 @@ TEST_CASE("normal terms and their derivatives equal those of NormalConstraintPla
             q[i][0] = sheetX(q[i][1], q[i][2]) + 3 * noise(rng);
         }
         const int plane = trial % 3;
-        std::unique_ptr<ceres::CostFunction> term(NormalConstraintPlane::Create(*grids.volume, plane, 10.0, 0.1));
+        std::unique_ptr<ceres::CostFunction> term(NormalConstraintPlane::Create(
+            *grids.volume, plane, 10.0, 0.1, false, -1, -1, false, grid.snap_range, grid.turn_cos, lock, grid.snap_trigger));
         const double* parameters[4] = {q[0], q[1], q[2], q[3]};
         double* jacobians[4] = {expected, expected + 3, expected + 6, expected + 9};
         REQUIRE(term->Evaluate(parameters, &r, jacobians));
@@ -107,6 +119,22 @@ TEST_CASE("normal terms and their derivatives equal those of NormalConstraintPla
     CHECK(nonzero > 500);
     // The two search the snap pair in float and double: a tie may fall the other way.
     CHECK(differ <= 3);
+}
+
+TEST_CASE("the merger lock's placement term equals NormalOffsetPriorLoss")
+{
+    std::mt19937 rng(3);
+    std::normal_distribution<double> noise;
+    for (int trial = 0; trial < 200; ++trial) {
+        const cv::Vec3d at(noise(rng), noise(rng), noise(rng)), n = cv::normalize(cv::Vec3d(noise(rng), noise(rng), noise(rng)));
+        const double p[3] = {at[0] + 3 * noise(rng), at[1] + 3 * noise(rng), at[2] + 3 * noise(rng)};
+        std::unique_ptr<ceres::CostFunction> term(NormalOffsetPriorLoss::Create(at, n, 1.5, 0.5));
+        const double* parameters[1] = {p};
+        double r, expected[3], J[3], *jacobians[1] = {expected};
+        REQUIRE(term->Evaluate(parameters, &r, jacobians));
+        CHECK(ls::offsetTerm({{at[0], at[1], at[2]}, {n[0], n[1], n[2]}, 1.5, 0.5}, p, J) == doctest::Approx(r));
+        for (int i = 0; i < 3; ++i) CHECK(J[i] == doctest::Approx(expected[i]));
+    }
 }
 
 TEST_CASE("a whole window ends at the cost that ceres::Solve finds, and held vertices stay")

@@ -20,8 +20,6 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
-#include <cstdio>
-#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <memory>
@@ -33,8 +31,6 @@ namespace vc::tracer::local_solve {
 inline constexpr float kRoiRadius = 64.0f;    // NormalConstraintPlane::roi_radius_
 inline constexpr float kPathRadius = 80.0f;   // NormalConstraintPlane::query_radius_
 inline constexpr float kSnapMove = 1.0f;      // NormalConstraintPlane::cache_radius_snap_
-inline constexpr double kSnapRange = 16.0;    // snap_search_range
-inline constexpr double kSnapTrigger = 4.0;   // snap_trig_th
 
 // Eight floats at a time (GCC and Clang vector types: AVX, SSE or NEON, whatever the build targets).
 using Float8 = float __attribute__((vector_size(32)));
@@ -97,20 +93,9 @@ public:
             old_.erase(it);
         } else {
             tile = make(plane, slice, tx, ty);
-            ++made;
-            segments += tile->n;
         }
         bytes_ += tile->bytes();
         return young_.emplace(key, std::move(tile)).first->second.get();
-    }
-
-    uint64_t made = 0, segments = 0, solves = 0, evaluations = 0, normal_evaluations = 0, scanned = 0;
-    ~Tiles()
-    {
-        if (std::getenv("VC_LOCAL_SOLVE_STATS") && solves)
-            fprintf(stderr, "local solves %llu, evaluations %llu, normal terms %llu scanning %.0f segments each, tiles made %llu of %.0f segments, now %zu bytes\n",
-                    (unsigned long long)solves, (unsigned long long)evaluations, (unsigned long long)normal_evaluations,
-                    double(scanned) / std::max<double>(1, normal_evaluations), (unsigned long long)made, double(segments) / std::max<double>(1, made), bytes_);
     }
 
 private:
@@ -193,6 +178,11 @@ struct Grid {
     double scale = 1.0;
     int spacing = 1;
     int z_min = -1, z_max = std::numeric_limits<int>::max();
+    double snap_range = 16.0;     // snap_search_range
+    double snap_trigger = 4.0;    // snap_trig_th
+    double turn_cos = -1.0;       // max_snap_seg_turn_cos: the merger lock leaves out segments turned farther from the edge
+    bool coast = false;           // coast_on_no_snap: no snap pair costs nothing
+    bool turnLimit() const { return turn_cos > -0.99; }
     Tiles* tiles = nullptr;
 };
 
@@ -254,8 +244,6 @@ inline double normalTerm(const Grid& grid, NormalTerm& term, const double* a, co
     }
     const Tile& tile = *term.tile;
     if (!tile.present) return 0;
-    ++grid.tiles->normal_evaluations;
-    grid.tiles->scanned += tile.stride;
 
     const double ex = p2x - p1x, ey = p2y - p1y, len_sq = ex * ex + ey * ey, len = std::sqrt(len_sq);
     const double nx = ey / len, ny = -ex / len;
@@ -268,14 +256,17 @@ inline double normalTerm(const Grid& grid, NormalTerm& term, const double* a, co
         const float fnx = float(nx), fny = float(ny);
         const Float8 one = Float8{} + 1.0f, ten = Float8{} + 10.0f;
         const Int8 sign = Int8{} + std::numeric_limits<int32_t>::min();
+        const bool limit = grid.turnLimit();
+        const float turn = float(grid.turn_cos);
         for (int i = 0; i < tile.stride;) {
             // Short float sums, collected in double.
             Float8 s{}, sx{}, sy{};
             for (const int end = std::min(tile.stride, i + 128); i < end; i += 8) {
                 const Float8 dx = mx - load8(MX + i), dy = my - load8(MY + i), d = dx * dx + dy * dy;
-                const Float8 w = Float8(Int8(one / (d > ten ? d : ten)) & Int8(d <= kRoiRadius * kRoiRadius));
-                const Float8 sx_ = load8(NX + i), sy_ = load8(NY + i);
-                const Float8 signed_w = Float8(Int8(w) ^ (Int8(fnx * sx_ + fny * sy_) & sign));
+                Float8 w = Float8(Int8(one / (d > ten ? d : ten)) & Int8(d <= kRoiRadius * kRoiRadius));
+                const Float8 sx_ = load8(NX + i), sy_ = load8(NY + i), along = fnx * sx_ + fny * sy_;
+                if (limit) w = Float8(Int8(w) & (Int8(along >= turn) | Int8(along <= -turn)));
+                const Float8 signed_w = Float8(Int8(w) ^ (Int8(along) & sign));
                 s += w;
                 sx += signed_w * sx_;
                 sy += signed_w * sy_;
@@ -317,12 +308,20 @@ inline double normalTerm(const Grid& grid, NormalTerm& term, const double* a, co
     if (term.w_snap != 0.0) {
         const float move = (x1 - term.x1) * (x1 - term.x1) + (y1 - term.y1) * (y1 - term.y1) +
                            (x2 - term.x2) * (x2 - term.x2) + (y2 - term.y2) * (y2 - term.y2);
-        if (term.slice != slice || !(move < kSnapMove * kSnapMove)) {
+        // With a turn limit the pair depends on the edge's direction and is looked up every time.
+        if (grid.turnLimit() || term.slice != slice || !(move < kSnapMove * kSnapMove)) {
             term.slice = slice;
             term.x1 = x1; term.y1 = y1; term.x2 = x2; term.y2 = y2;
             term.found = false;
             const float *AX = tile.ax(), *AY = tile.ay(), *BX = tile.bx(), *BY = tile.by();
-            constexpr float trigger = float(kSnapTrigger * kSnapTrigger), range = float(kSnapRange * kSnapRange);
+            const float trigger = float(grid.snap_trigger * grid.snap_trigger), range = float(grid.snap_range * grid.snap_range);
+            const float *MX = tile.mx(), *MY = tile.my(), *NX = tile.nx(), *NY = tile.ny();
+            // The merger lock: segment i lies along the edge, j along i, and j's middle within the range of i's line.
+            const auto lies_along_edge = [&](int i) { return std::abs(nx * NX[i] + ny * NY[i]) >= grid.turn_cos; };
+            const auto continues = [&](int i, int j) {
+                return std::abs(NX[j] * NX[i] + NY[j] * NY[i]) >= grid.turn_cos &&
+                       std::abs((MX[j] - x2) * NX[i] + (MY[j] - y2) * NY[i]) <= grid.snap_range;
+            };
             float best = std::numeric_limits<float>::max();
             for (int block = 0; block < tile.stride; block += 8) {
                 const Float8 ax = load8(AX + block), ay = load8(AY + block);
@@ -339,11 +338,13 @@ inline double normalTerm(const Grid& grid, NormalTerm& term, const double* a, co
                 for (int q = 0; q < 8; ++q) {
                     if (!(d2[q] < trigger)) continue;
                     const int i = block + q;
+                    if (grid.turnLimit() && !lies_along_edge(i)) continue;
                     for (const int j : {i + 1, i - 1}) {
                         if (!(tile.link[i] & (j > i ? 2 : 1))) continue;
+                        if (grid.turnLimit() && !continues(i, j)) continue;
                         const float d1 = pointSegmentSq(x1, y1, AX[j], AY[j], BX[j], BY[j]);
                         if (!(d1 < range)) continue;
-                        const float d = 0.5f * (std::sqrt(d1) / float(kSnapRange) + std::sqrt(d2[q]) / float(kSnapTrigger));
+                        const float d = 0.5f * (std::sqrt(d1) / float(grid.snap_range) + std::sqrt(d2[q]) / float(grid.snap_trigger));
                         if (d < best) {
                             best = d;
                             term.found = true;
@@ -370,14 +371,14 @@ inline double normalTerm(const Grid& grid, NormalTerm& term, const double* a, co
                 return root / range;
             };
             double h1[2], h2[2];
-            const double d1 = distance(p1x, p1y, term.pair.data(), kSnapRange, h1);
-            const double d2 = distance(p2x, p2y, term.pair.data() + 4, kSnapTrigger, h2);
+            const double d1 = distance(p1x, p1y, term.pair.data(), grid.snap_range, h1);
+            const double d2 = distance(p2x, p2y, term.pair.data() + 4, grid.snap_trigger, h2);
             value += term.w_snap * (d1 * (1 - d2) + d2);
             g1x += term.w_snap * (1 - d2) * h1[0];
             g1y += term.w_snap * (1 - d2) * h1[1];
             g2x += term.w_snap * (1 - d1) * h2[0];
             g2y += term.w_snap * (1 - d1) * h2[1];
-        } else {
+        } else if (!grid.coast) {
             value += term.w_snap;
         }
     }
@@ -468,6 +469,20 @@ inline double dirichletTerm(double unit, double w, double eps_abs, double eps_re
     return w * (e - 4);
 }
 
+// NormalOffsetPriorLoss: keeps a new vertex near the plane through `at` with normal `n`
+struct Offset {
+    std::array<double, 3> at, n;
+    double deadzone, w;
+};
+inline double offsetTerm(const Offset& o, const double* p, double* J)
+{
+    const double d = (p[0] - o.at[0]) * o.n[0] + (p[1] - o.at[1]) * o.n[1] + (p[2] - o.at[2]) * o.n[2];
+    const bool inside = std::abs(d) <= o.deadzone;
+    const double slope = 0.1 * o.w + (inside ? 0.0 : o.w);
+    for (int i = 0; i < 3; ++i) J[i] = slope * o.n[i];
+    return 0.1 * o.w * d + (inside ? 0.0 : std::copysign(o.w * (std::abs(d) - o.deadzone), d));
+}
+
 // One problem: vertices (some free), terms, and Ceres' trust-region loop.
 class Problem {
 public:
@@ -488,6 +503,7 @@ public:
         free_.clear();
         terms_.clear();
         normals_.clear();
+        offsets_.clear();
         unknowns_ = 0;
         band_ = 3;
         if (grid_.tiles) grid_.tiles->beginSolve(grid_.volume);
@@ -508,6 +524,10 @@ public:
         if (add({Kind::Normal, 4, {a, b1, b2, c}, 0, 0, int(normals_.size())}))
             normals_.push_back({.plane = plane, .w_normal = w_normal, .w_snap = w_snap});
     }
+    void offset(int p, const Offset& o)
+    {
+        if (add({Kind::Offset, 1, {p, 0, 0, 0}, 0, 0, int(offsets_.size())})) offsets_.push_back(o);
+    }
     size_t terms() const { return terms_.size(); }
     int unknowns() const { return unknowns_; }
 
@@ -515,7 +535,6 @@ public:
     {
         Result result;
         const int n = unknowns_, width = band_;
-        if (grid_.tiles) ++grid_.tiles->solves;
         if (n == 0 || terms_.empty()) return result;
         x_.resize(n);
         for (size_t i = 0; i < points_.size(); ++i)
@@ -602,13 +621,13 @@ public:
     double term(size_t i, double* J) { return evaluateTerm(terms_[i], J); }
 
 private:
-    enum class Kind : uint8_t { Dist, Straight, Dirichlet, Normal };
+    enum class Kind : uint8_t { Dist, Straight, Dirichlet, Normal, Offset };
     struct Term {
         Kind kind;
         uint8_t count;
         std::array<int, 4> point;
         double w, p;
-        int normal;
+        int extra;  // place in normals_ or offsets_
     };
 
     bool add(const Term& term)
@@ -638,7 +657,8 @@ private:
             case Kind::Dist: return distTerm(t.p, t.w, p(0), p(1), J);
             case Kind::Straight: return straightTerm(t.w, t.p, p(0), p(1), p(2), J);
             case Kind::Dirichlet: return dirichletTerm(t.p, t.w, 1e-8, 1e-2, p(0), p(1), p(2), J);
-            case Kind::Normal: return normalTerm(grid_, normals_[t.normal], p(0), p(1), p(2), p(3), J);
+            case Kind::Normal: return normalTerm(grid_, normals_[t.extra], p(0), p(1), p(2), p(3), J);
+            case Kind::Offset: return offsetTerm(offsets_[t.extra], p(0), J);
         }
         return 0;
     }
@@ -647,7 +667,6 @@ private:
     bool evaluate(double& cost, std::vector<double>& H, std::vector<double>& g)
     {
         const int width = band_;
-        if (grid_.tiles) ++grid_.tiles->evaluations;
         H.assign(size_t(unknowns_) * width + 8, 0.0);
         g.assign(unknowns_, 0.0);
         cost = 0;
@@ -760,6 +779,7 @@ private:
     std::vector<int> free_;
     std::vector<Term> terms_;
     std::vector<NormalTerm> normals_;
+    std::vector<Offset> offsets_;
     int unknowns_ = 0, band_ = 3;
     std::vector<double> x_, candidate_, scale_, step_, damp_, H_, H2_, g_, g2_, U_;
 };

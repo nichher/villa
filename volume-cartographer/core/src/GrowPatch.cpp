@@ -660,7 +660,6 @@ struct TraceData {
 
     // "local_solver": "direct": the small solves run in LocalSolve.hpp where it knows every term.
     bool direct_solver = false;
-    double direct_tolerance = 1e-6;  // relative change of the cost at which a small solve ends, as in Ceres
 };
 
 class ReferenceClearanceCost {
@@ -2226,7 +2225,7 @@ struct LocalOptTimingAccumulator {
 // Whether LocalSolve.hpp has every term that a local solve would get.
 static bool direct_solver_applies(const TraceData& trace_data, const LossSettings& settings)
 {
-    if (!trace_data.direct_solver || settings.merger_lock.enable || settings.reference_raycast_enabled() ||
+    if (!trace_data.direct_solver || settings.reference_raycast_enabled() ||
         trace_data.point_correction.isValid())
         return false;
     if (!trace_data.direction_fields.empty() && settings.w[DIRECTION] > 0.0f)
@@ -2250,6 +2249,12 @@ static DirectSolver& begin_direct_solve(const TraceData& trace_data, const LossS
         grid.spacing = trace_data.ngv->sliceSpacing();
         grid.z_min = settings.z_min;
         grid.z_max = settings.z_max;
+        // As in gen_normal_loss().
+        const auto& lock = settings.merger_lock;
+        grid.snap_range = lock.effective_snap_range();
+        grid.snap_trigger = lock.enable ? std::min(4.0, 0.5 * grid.snap_range) : 4.0;
+        grid.turn_cos = lock.snap_seg_turn_cos();
+        grid.coast = lock.enable;
         grid.tiles = &solver.tiles;
     }
     solver.problem.begin(grid);
@@ -2319,13 +2324,15 @@ static float direct_local_optimization(int radius, const cv::Vec2i& p, TracePara
                     problem.normal(id_of(v), id_of(q), id_of(d), id_of(u), plane, w_normal, w_snap);
                 }
         }
-    const auto result = problem.solve({.max_iterations = max_iterations, .function_tolerance = trace_data.direct_tolerance});
+    const auto result = problem.solve({.max_iterations = max_iterations});
     return std::sqrt(result.cost / std::max<size_t>(1, problem.terms()));
 }
 
-// The first solve of a new vertex: its distance and straightness losses, everything else held.
+// The first solve of a new vertex: its distance and straightness losses and, with the merger lock, the pull towards
+// the extrapolated sheet. Everything else is held.
 static void direct_place_vertex(const cv::Vec2i& p, TraceParameters& params, const TraceData& trace_data,
-                                const LossSettings& settings, const ceres::Solver::Options& options)
+                                const LossSettings& settings, const ceres::Solver::Options& options,
+                                const std::optional<vc::tracer::local_solve::Offset>& prior)
 {
     auto& problem = begin_direct_solve(trace_data, settings).problem;
     int ids[5][5];
@@ -2350,6 +2357,7 @@ static void direct_place_vertex(const cv::Vec2i& p, TraceParameters& params, con
             problem.straight(id(a), id(b), id(c), settings.w[LossType::STRAIGHT], settings.merger_lock.straight_cos_th());
         }
     }
+    if (prior) problem.offset(id({0, 0}), *prior);
     problem.solve({.max_iterations = options.max_num_iterations, .function_tolerance = options.function_tolerance});
 }
 
@@ -2623,7 +2631,6 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
     if (local_solver != "ceres" && local_solver != "direct")
         throw std::runtime_error("local_solver must be \"ceres\" or \"direct\"");
     trace_data.direct_solver = local_solver == "direct";
-    trace_data.direct_tolerance = params.value("local_solver_tolerance", 1e-6);
     if (anchor_requested) {
         const auto xyz = params.at("seed_anchor_xyz").get<std::vector<double>>();
         if (xyz.size() != 3) throw std::runtime_error("seed_anchor_xyz needs three coordinates");
@@ -4239,8 +4246,14 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
                     trace_params.dpoints(p) = init;
 
                     trace_params.state(p) = STATE_LOC_VALID | STATE_COORD_VALID;
+                    const auto& lock = gen_loss.merger_lock;
+                    const bool use_prior = use_ml && has_extrap && cv::norm(n_ref) > 0.5 && lock.extrap_weight > 0.0;
                     if (direct_solver_applies(trace_data, gen_loss)) {
-                        direct_place_vertex(p, trace_params, trace_data, gen_loss, options);
+                        std::optional<vc::tracer::local_solve::Offset> prior;
+                        if (use_prior)
+                            prior = {{p_extrap[0], p_extrap[1], p_extrap[2]}, {n_ref[0], n_ref[1], n_ref[2]},
+                                     lock.extrap_deadzone_vx, lock.extrap_weight};
+                        direct_place_vertex(p, trace_params, trace_data, gen_loss, options, prior);
                     } else {
                         ceres::Problem problem;
                         DirectionLosses directions(problem);
@@ -4248,11 +4261,9 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
 
                         add_losses(problem, p, trace_params, trace_data, gen_loss, flags);
                         add_direction_losses(directions, p, trace_params, trace_data, gen_loss);
-                        if (use_ml && has_extrap && cv::norm(n_ref) > 0.5 && gen_loss.merger_lock.extrap_weight > 0.0) {
+                        if (use_prior) {
                             problem.AddResidualBlock(
-                                NormalOffsetPriorLoss::Create(p_extrap, n_ref,
-                                                              gen_loss.merger_lock.extrap_deadzone_vx,
-                                                              gen_loss.merger_lock.extrap_weight),
+                                NormalOffsetPriorLoss::Create(p_extrap, n_ref, lock.extrap_deadzone_vx, lock.extrap_weight),
                                 nullptr, &trace_params.dpoints(p)[0]);
                         }
 

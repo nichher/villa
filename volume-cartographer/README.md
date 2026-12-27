@@ -384,9 +384,10 @@ The default is `"ceres"`. The direct solver minimises the same losses with the
 same stopping rules, but rounds differently. Growing amplifies rounding, so the
 surface is not the one Ceres gives: it differs about as much as two Ceres runs
 with different `--rng-seed`. Each thread keeps up to about 200 MB of grid
-segments, so many threads in one process need more memory. Runs that use a
-merger lock, reference ray casting, point corrections, direction fields or per-
-vertex weights keep using Ceres.
+segments, so many threads in one process need more memory. It also runs the
+merger-safe sheet lock (`merger_lock_enable`). Runs that use reference ray
+casting, point corrections, direction fields or per-vertex weights keep using
+Ceres.
 
 The Ceres grower can use a local volume of sheet directions when continuing a
 segment. For example, save the following as `guide.json` and run
