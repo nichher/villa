@@ -1,0 +1,95 @@
+runs 2450 of 2450 | errors in the measuring 0
+
+## Speed: same machine, mixed order, only runs that every program finished
+
+B: 8 at once, 1 thread, 50 rounds; 24 runs per program
+main           mean   136.5 s | gain  1.00 (per run 1.00 .. 1.00 .. 1.00) | cpu   143.3 s | peak 1.82 GB | same file as main 24/24
+main+jemalloc  mean   114.2 s | gain  1.19 (per run 1.01 .. 1.20 .. 1.36) | cpu   120.0 s | peak 1.80 GB | same file as main 24/24
+main+PRport    mean   117.0 s | gain  1.17 (per run 1.00 .. 1.17 .. 1.35) | cpu   123.0 s | peak 1.89 GB | same file as main 24/24
+ours           mean    17.7 s | gain  7.71 (per run 6.65 .. 7.79 .. 9.00) | cpu    18.6 s | peak 2.04 GB | same file as main 0/24
+ours+jemalloc  mean    16.3 s | gain  8.37 (per run 7.15 .. 8.45 .. 9.33) | cpu    17.2 s | peak 2.02 GB | same file as main 0/24
+    0826 main 151.0 s; main+jemalloc 1.17x, main+PRport 1.20x, ours 7.62x, ours+jemalloc 8.42x
+    0125 main 121.5 s; main+jemalloc 1.21x, main+PRport 1.17x, ours 8.39x, ours+jemalloc 8.70x
+    1203 main 160.7 s; main+jemalloc 1.24x, main+PRport 1.25x, ours 7.98x, ours+jemalloc 9.00x
+    1447 main 112.7 s; main+jemalloc 1.15x, main+PRport 1.02x, ours 6.89x, ours+jemalloc 7.28x
+
+A: machine full, 1 thread, 50 rounds; 450 runs per program
+main           mean   194.7 s | gain  1.00 (per run 1.00 .. 1.00 .. 1.00) | cpu   201.6 s | peak 2.00 GB | same file as main 450/450 | good cm2 930, per process hour 38.2
+main+jemalloc  mean   163.8 s | gain  1.19 (per run 0.95 .. 1.19 .. 1.46) | cpu   169.6 s | peak 1.97 GB | same file as main 450/450 | good cm2 930, per process hour 45.4
+main+PRport    mean   171.1 s | gain  1.14 (per run 0.87 .. 1.16 .. 1.52) | cpu   177.2 s | peak 2.09 GB | same file as main 450/450 | good cm2 930, per process hour 43.5
+ours           mean    23.3 s | gain  8.37 (per run 5.24 .. 8.27 .. 17.25) | cpu    24.0 s | peak 2.24 GB | same file as main 0/450 | good cm2 925, per process hour 318.4
+ours+jemalloc  mean    21.3 s | gain  9.12 (per run 5.68 .. 9.08 .. 16.95) | cpu    22.0 s | peak 2.21 GB | same file as main 0/450 | good cm2 925, per process hour 346.9
+    0826 main 184.9 s; main+jemalloc 1.16x, main+PRport 1.14x, ours 8.00x, ours+jemalloc 8.70x
+    0125 main 190.8 s; main+jemalloc 1.18x, main+PRport 1.13x, ours 9.10x, ours+jemalloc 9.84x
+    1203 main 206.8 s; main+jemalloc 1.18x, main+PRport 1.11x, ours 8.88x, ours+jemalloc 9.68x
+    1447 main 195.4 s; main+jemalloc 1.21x, main+PRport 1.15x, ours 8.00x, ours+jemalloc 8.74x
+
+C: machine full, 1 thread, 100 rounds; 8 runs per program
+main           mean   494.0 s | gain  1.00 (per run 1.00 .. 1.00 .. 1.00) | cpu   519.4 s | peak 1.96 GB | same file as main 8/8 | good cm2 37, per process hour 33.6
+main+jemalloc  mean   402.3 s | gain  1.23 (per run 1.13 .. 1.23 .. 1.28) | cpu   423.2 s | peak 1.86 GB | same file as main 8/8 | good cm2 37, per process hour 41.2
+main+PRport    mean   423.1 s | gain  1.17 (per run 1.04 .. 1.19 .. 1.25) | cpu   444.7 s | peak 2.02 GB | same file as main 8/8 | good cm2 37, per process hour 39.2
+ours           mean    88.7 s | gain  5.57 (per run 2.79 .. 6.09 .. 8.79) | cpu    93.4 s | peak 2.55 GB | same file as main 0/8 | good cm2 36, per process hour 181.6
+ours+jemalloc  mean    75.4 s | gain  6.55 (per run 3.42 .. 7.03 .. 10.42) | cpu    79.3 s | peak 2.48 GB | same file as main 0/8 | good cm2 36, per process hour 213.7
+    0826 main 448.5 s; main+jemalloc 1.24x, main+PRport 1.19x, ours 4.18x, ours+jemalloc 5.06x
+    0125 main 397.5 s; main+jemalloc 1.23x, main+PRport 1.15x, ours 7.18x, ours+jemalloc 8.05x
+    1203 main 816.7 s; main+jemalloc 1.26x, main+PRport 1.22x, ours 6.00x, ours+jemalloc 7.45x
+    1447 main 313.2 s; main+jemalloc 1.13x, main+PRport 1.04x, ours 5.57x, ours+jemalloc 5.80x
+
+D: 8 threads each, 4 at once, 50 rounds; 8 runs per program
+main           mean    44.3 s | gain  1.00 (per run 1.00 .. 1.00 .. 1.00) | cpu   212.1 s | peak 1.80 GB | same file as main 8/8
+main+jemalloc  mean    37.1 s | gain  1.19 (per run 0.85 .. 1.30 .. 1.42) | cpu   166.4 s | peak 1.79 GB | same file as main 0/8
+main+PRport    mean    30.6 s | gain  1.45 (per run 1.36 .. 1.39 .. 1.64) | cpu   142.2 s | peak 1.92 GB | same file as main 0/8
+ours           mean    11.7 s | gain  3.80 (per run 2.65 .. 4.07 .. 5.83) | cpu    51.4 s | peak 3.05 GB | same file as main 0/8
+ours+jemalloc  mean    10.5 s | gain  4.24 (per run 3.73 .. 4.12 .. 5.60) | cpu    47.5 s | peak 3.31 GB | same file as main 0/8
+    0826 main 37.5 s; main+jemalloc 1.22x, main+PRport 1.40x, ours 4.10x, ours+jemalloc 4.23x
+    0125 main 39.0 s; main+jemalloc 1.35x, main+PRport 1.39x, ours 3.19x, ours+jemalloc 3.98x
+    1203 main 45.8 s; main+jemalloc 1.37x, main+PRport 1.37x, ours 3.29x, ours+jemalloc 3.76x
+    1447 main 54.8 s; main+jemalloc 0.99x, main+PRport 1.61x, ours 4.82x, ours+jemalloc 5.00x
+
+## Failures in part A
+main           runs 450 | no surface 0 | exit code not 0: 0 | good area under .3 cm2: 10 | failed by scroll 0826:0 0125:0 1203:0 1447:0
+main+jemalloc  runs 450 | no surface 0 | exit code not 0: 0 | good area under .3 cm2: 10 | failed by scroll 0826:0 0125:0 1203:0 1447:0
+main+PRport    runs 450 | no surface 0 | exit code not 0: 0 | good area under .3 cm2: 10 | failed by scroll 0826:0 0125:0 1203:0 1447:0
+ours           runs 450 | no surface 0 | exit code not 0: 0 | good area under .3 cm2: 14 | failed by scroll 0826:0 0125:0 1203:0 1447:0
+ours+jemalloc  runs 450 | no surface 0 | exit code not 0: 0 | good area under .3 cm2: 14 | failed by scroll 0826:0 0125:0 1203:0 1447:0
+
+## R1 good area, ours / main (150 of 150 seeds complete)
+0826  seeds 30 ratio 0.996 (95 % 0.963 .. 1.028) | ours 50.1 cm2, main 50.3 cm2 PASS
+0125  seeds 30 ratio 0.992 (95 % 0.974 .. 1.007) | ours 66.2 cm2, main 66.7 cm2 PASS
+1203  seeds 30 ratio 0.989 (95 % 0.964 .. 1.010) | ours 63.6 cm2, main 64.3 cm2 PASS
+1447  seeds 60 ratio 1.000 (95 % 0.990 .. 1.008) | ours 128.5 cm2, main 128.6 cm2 PASS
+all   seeds 150 ratio 0.995 (95 % 0.986 .. 1.004) | ours 308.5 cm2, main 310.0 cm2 PASS
+R1 PASS 
+
+## R2 failed runs: main 0 ours 0 of 450 PASS
+
+## R3 distance between two surfaces of the same seed, voxels
+0826  ours against main: median 11.786, share over 5 voxels 0.605, share under half a voxel 0.124, pairs 90
+0826  main against main: median 11.599, share over 5 voxels 0.613, share under half a voxel 0.122, pairs 90
+0826  ours against ours: median 12.920, share over 5 voxels 0.617, share under half a voxel 0.122, pairs 90
+0125  ours against main: median 1.342, share over 5 voxels 0.269, share under half a voxel 0.332, pairs 90
+0125  main against main: median 1.228, share over 5 voxels 0.263, share under half a voxel 0.336, pairs 90
+0125  ours against ours: median 1.257, share over 5 voxels 0.278, share under half a voxel 0.330, pairs 90
+1203  ours against main: median 3.101, share over 5 voxels 0.419, share under half a voxel 0.205, pairs 90
+1203  main against main: median 2.264, share over 5 voxels 0.416, share under half a voxel 0.202, pairs 90
+1203  ours against ours: median 3.077, share over 5 voxels 0.422, share under half a voxel 0.205, pairs 90
+1447  ours against main: median 0.617, share over 5 voxels 0.267, share under half a voxel 0.448, pairs 180
+1447  main against main: median 0.633, share over 5 voxels 0.281, share under half a voxel 0.449, pairs 180
+1447  ours against ours: median 0.608, share over 5 voxels 0.277, share under half a voxel 0.458, pairs 180
+all   ours against main: median 1.972, share over 5 voxels 0.366, share under half a voxel 0.311, pairs 450
+all   main against main: median 1.831, share over 5 voxels 0.371, share under half a voxel 0.312, pairs 450
+all   ours against ours: median 2.023, share over 5 voxels 0.374, share under half a voxel 0.315, pairs 450
+R3 PASS 
+
+## R4 wrong wrap, against the published surfaces of PHerc1447
+main           wrong 0.4623, unclear 0.1133 of the compared points; surfaces more than 5 % wrong: 77 of 90; beyond the published surface 0.11
+main+jemalloc  wrong 0.4623, unclear 0.1133 of the compared points; surfaces more than 5 % wrong: 77 of 90; beyond the published surface 0.11
+main+PRport    wrong 0.4623, unclear 0.1133 of the compared points; surfaces more than 5 % wrong: 77 of 90; beyond the published surface 0.11
+ours           wrong 0.4579, unclear 0.1143 of the compared points; surfaces more than 5 % wrong: 77 of 90; beyond the published surface 0.11
+ours+jemalloc  wrong 0.4579, unclear 0.1143 of the compared points; surfaces more than 5 % wrong: 77 of 90; beyond the published surface 0.11
+ours - main per seed -0.0032 (95 % -0.0104 .. 0.0045)
+R4 PASS 
+
+## R5 peak memory main 2.00 GB, ours 3.05 GB LOSS
+
+VERDICT "as good as the old one": PASS 
