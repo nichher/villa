@@ -1,0 +1,71 @@
+runs 1596, start points complete 120 of 120, errors in the measuring 0
+
+## Speed (each start point: all programs on the same runner, 3 at once, 1 thread)
+50 rounds 0211  ceres+lock  187.4 s, direct+lock  21.3 s:  8.79x (median 8.70, range 5.65..19.94), 180 runs
+50 rounds 0841  ceres+lock  210.0 s, direct+lock  27.2 s:  7.72x (median 7.81, range 4.06..13.34), 180 runs
+50 rounds all   ceres+lock  198.7 s, direct+lock  24.3 s:  8.19x (median 8.24, range 4.06..19.94), 360 runs
+50 rounds 0211  ceres       186.2 s, direct       20.8 s:  8.97x (median 9.06, range 4.58..14.96), 180 runs
+50 rounds 0841  ceres       153.0 s, direct       23.2 s:  6.60x (median 6.54, range 4.08..10.79), 180 runs
+50 rounds all   ceres       169.6 s, direct       22.0 s:  7.72x (median 7.66, range 4.08..14.96), 360 runs
+100 rounds 0211  ceres+lock 1027.2 s, direct+lock 130.8 s:  7.85x (median 8.90, range 6.14..14.10), 6 runs, good cm2 37.0 / 39.3
+100 rounds 0841  ceres+lock 1124.3 s, direct+lock 216.6 s:  5.19x (median 5.66, range 3.97..11.75), 6 runs, good cm2 35.6 / 36.1
+100 rounds all   ceres+lock 1075.8 s, direct+lock 173.7 s:  6.19x (median 7.02, range 3.97..14.10), 12 runs, good cm2 72.7 / 75.4
+
+## Same as before the change (sha of x, y, z)
+direct equal in 120 of 120
+ceres+lock equal in 12 of 12
+
+## Runs without a surface or with an error
+{'ceres+lock': 0, 'direct+lock': 0, 'ceres': 0, 'direct': 0} of 360
+peak memory GB {'ceres+lock': 2.286, 'direct+lock': 2.538, 'ceres': 2.257, 'direct': 2.443}
+mean good cm2 {'ceres+lock': 2.336, 'direct+lock': 2.357, 'ceres': 2.537, 'direct': 2.525} mean cm2 {'ceres+lock': 3.178, 'direct+lock': 3.177, 'ceres': 3.274, 'direct': 3.274}
+vertices refused by the lock, mean {'ceres+lock': 3006.4, 'direct+lock': 3011.9}
+R2 PASS
+
+## R1 good area, direct / ceres
+with lock 0211  1.007 (95 % 0.998 .. 1.018), 60 points PASS
+with lock 0841  1.011 (95 % 0.994 .. 1.029), 60 points PASS
+with lock all   1.009 (95 % 1.000 .. 1.018), 120 points PASS
+without   0211  0.997 (95 % 0.988 .. 1.007), 60 points 
+without   0841  0.994 (95 % 0.980 .. 1.008), 60 points 
+without   all   0.996 (95 % 0.988 .. 1.004), 120 points 
+R1 PASS 
+
+## R3 distance between surfaces of one start point (voxels)
+0211  direct+lock against ceres+lock  median 0.663, over 5 voxels 0.295, under half a voxel 0.447
+0211  ceres+lock  against ceres+lock  median 0.631, over 5 voxels 0.300, under half a voxel 0.450
+0211  direct+lock against direct+lock median 0.784, over 5 voxels 0.296, under half a voxel 0.445
+0211  direct      against ceres       median 0.228, over 5 voxels 0.126, under half a voxel 0.616
+0211  ceres       against ceres       median 0.218, over 5 voxels 0.129, under half a voxel 0.616
+0841  direct+lock against ceres+lock  median 14.417, over 5 voxels 0.674, under half a voxel 0.118
+0841  ceres+lock  against ceres+lock  median 11.836, over 5 voxels 0.680, under half a voxel 0.114
+0841  direct+lock against direct+lock median 11.984, over 5 voxels 0.676, under half a voxel 0.115
+0841  direct      against ceres       median 2.425, over 5 voxels 0.384, under half a voxel 0.245
+0841  ceres       against ceres       median 2.206, over 5 voxels 0.373, under half a voxel 0.257
+all   direct+lock against ceres+lock  median 6.439, over 5 voxels 0.485, under half a voxel 0.282
+all   ceres+lock  against ceres+lock  median 6.380, over 5 voxels 0.490, under half a voxel 0.282
+all   direct+lock against direct+lock median 6.685, over 5 voxels 0.486, under half a voxel 0.280
+all   direct      against ceres       median 0.790, over 5 voxels 0.255, under half a voxel 0.430
+all   ceres       against ceres       median 0.755, over 5 voxels 0.251, under half a voxel 0.437
+share over 5 voxels 0.990x, median 1.009x (95 % 0.75 .. 1.15)
+R3 PASS 
+
+## R4 wrong wrap against published surfaces
+0211  ceres+lock  wrong 0.2412, unclear 0.1124, surfaces over 5 % wrong 75 of 90, compared points 12529928
+0211  direct+lock wrong 0.2398, unclear 0.1142, surfaces over 5 % wrong 75 of 90, compared points 12520703
+0211  ceres       wrong 0.2895, unclear 0.0671, surfaces over 5 % wrong 76 of 90, compared points 12407111
+0211  direct      wrong 0.2863, unclear 0.0672, surfaces over 5 % wrong 77 of 90, compared points 12408700
+      direct+lock - ceres+lock per point -0.0013 (95 % -0.0091 .. 0.0042)
+0841  ceres+lock  wrong 0.7170, unclear 0.1002, surfaces over 5 % wrong 90 of 90, compared points 14369830
+0841  direct+lock wrong 0.7046, unclear 0.1048, surfaces over 5 % wrong 90 of 90, compared points 14346730
+0841  ceres       wrong 0.6629, unclear 0.1158, surfaces over 5 % wrong 90 of 90, compared points 17389299
+0841  direct      wrong 0.6600, unclear 0.1167, surfaces over 5 % wrong 90 of 90, compared points 17291575
+      direct+lock - ceres+lock per point -0.0139 (95 % -0.0313 .. 0.0032)
+all   ceres+lock  wrong 0.4954, unclear 0.1059, surfaces over 5 % wrong 165 of 180, compared points 26899758
+all   direct+lock wrong 0.4880, unclear 0.1092, surfaces over 5 % wrong 165 of 180, compared points 26867433
+all   ceres       wrong 0.5074, unclear 0.0955, surfaces over 5 % wrong 166 of 180, compared points 29796410
+all   direct      wrong 0.5038, unclear 0.0960, surfaces over 5 % wrong 167 of 180, compared points 29700275
+      direct+lock - ceres+lock per point -0.0076 (95 % -0.0173 .. 0.0014)
+R4 PASS 
+
+VERDICT direct+lock as good as ceres+lock: PASS 

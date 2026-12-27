@@ -36,7 +36,24 @@ It passed the rule we had set for "as good as main".
 - Six of the 150 points came out clearly better (over 0.2 cm²) and six clearly worse.
 - Tested with GCC 13 on x86-64 Linux only, not on macOS or ARM.
 - The project's own tests give the same result with and without the change: the same 4 of about 250 fail on the test machine, all others pass.
-- Runs with a merger lock, reference ray casting, point corrections, direction fields or per-vertex weights still use Ceres.
+- Runs with reference ray casting, point corrections, direction fields or per-vertex weights still use Ceres.
+
+## With the merger-safe sheet lock
+
+villa has an option that is meant to keep the tracer from stepping to the next wrap at junctions (`merger_lock_enable`, [#2900](https://github.com/ScrollPrize/villa/pull/2900)). Since the second commit the direct solver works with it. New test, rules again fixed first ([lock/RULES.md](lock/RULES.md)): PHerc0211 and PHerc0841, 120 start points, three runs each, on free GitHub machines (4 cores, 3 runs at once; both solvers of a start point on the same machine).
+
+| lock on | Ceres | direct |
+|---|---|---|
+| 1 thread, 50 rounds (360 runs each) | 199 s | 24 s, **8.2x** (0211 8.8x, 0841 7.7x) |
+| 1 thread, 100 rounds (12 runs) | 1076 s | 174 s, 6.2x |
+| area that follows one sheet | 1 | 1.009 (95 % 1.000 to 1.018) |
+| runs that failed | 0 | 0 |
+| points on a wrong wrap, published surfaces of both scrolls | 49.5 % | 48.8 % |
+| highest memory | 2.3 GB | 2.5 GB |
+
+It passed the rule. With the lock off, the second commit gives the same files as the first, byte for byte (120 of 120 surfaces). After the test an unused printout and an undocumented setting were removed; the final code, built on villa's main of Dec 27 (`9adb258`), again gave the same files (8 of 8). In this test the plain direct solver was 7.7x as fast as plain Ceres (0211 9.0x, 0841 6.6x).
+
+**The lock is no cure by our measure.** With Ceres it lowers the share of points on a wrong wrap on PHerc0211 (29 % to 24 %), but on PHerc0841 the share is higher with it (66 % to 72 %). Two runs with different random numbers also lie farther apart with the lock than without. Our measure is the distance to the published surfaces, from random start points on them, difficult places included. The author of the lock used another measure, which we have not read, so this does not contradict his result.
 
 ## Pictures
 
@@ -62,11 +79,11 @@ Ubuntu 24.04, also in WSL; about 20 minutes, 3 GB of downloads, 10 GB of disk:
 curl -fsSL https://raw.githubusercontent.com/nichher/villa/local-solver-proof/try_it.sh -o try_it.sh && bash try_it.sh
 ```
 
-It builds the branch, runs its unit tests, traces one patch of PHerc1447 with both solvers and makes a picture. On a free 4-core GitHub machine it printed:
+It builds the branch, runs its unit tests, traces one patch of PHerc1447 with both solvers and makes a picture. On a free 4-core GitHub machine it printed (picture: [PR_example.png](PR_example.png)):
 
 ```
-  ceres     16.9 s   0.66 cm2
-  direct     1.9 s   0.66 cm2
+  ceres     16.8 s   0.66 cm2
+  direct     2.0 s   0.66 cm2
 ```
 
 In your own work: add `"local_solver": "direct"` to the parameter file.
@@ -77,4 +94,4 @@ In your own work: add `"local_solver": "direct"` to the parameter file.
 
 ## Files
 
-`bench/`: scripts, rules and patches of the comparison (`run.sh` is the whole job for one Ubuntu machine). `results/`: every run (`runs.jsonl`), the start points, the distances and the full tables (`verdict.txt`).
+`lock/`: the same for the test with the lock. `bench/`: scripts, rules and patches of the comparison (`run.sh` is the whole job for one Ubuntu machine). `results/`: every run (`runs.jsonl`), the start points, the distances and the full tables (`verdict.txt`).

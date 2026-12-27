@@ -1,0 +1,369 @@
+diff --git a/volume-cartographer/README.md b/volume-cartographer/README.md
+index 5ae1e104..7ac6f2d3 100644
+--- a/volume-cartographer/README.md
++++ b/volume-cartographer/README.md
+@@ -384,9 +384,10 @@ The default is `"ceres"`. The direct solver minimises the same losses with the
+ same stopping rules, but rounds differently. Growing amplifies rounding, so the
+ surface is not the one Ceres gives: it differs about as much as two Ceres runs
+ with different `--rng-seed`. Each thread keeps up to about 200 MB of grid
+-segments, so many threads in one process need more memory. Runs that use a
+-merger lock, reference ray casting, point corrections, direction fields or per-
+-vertex weights keep using Ceres.
++segments, so many threads in one process need more memory. It also runs the
++merger-safe sheet lock (`merger_lock_enable`). Runs that use reference ray
++casting, point corrections, direction fields or per-vertex weights keep using
++Ceres.
+ 
+ The Ceres grower can use a local volume of sheet directions when continuing a
+ segment. For example, save the following as `guide.json` and run
+diff --git a/volume-cartographer/core/src/GrowPatch.cpp b/volume-cartographer/core/src/GrowPatch.cpp
+index da4e0129..43d06580 100644
+--- a/volume-cartographer/core/src/GrowPatch.cpp
++++ b/volume-cartographer/core/src/GrowPatch.cpp
+@@ -2226,7 +2226,7 @@ struct LocalOptTimingAccumulator {
+ // Whether LocalSolve.hpp has every term that a local solve would get.
+ static bool direct_solver_applies(const TraceData& trace_data, const LossSettings& settings)
+ {
+-    if (!trace_data.direct_solver || settings.merger_lock.enable || settings.reference_raycast_enabled() ||
++    if (!trace_data.direct_solver || settings.reference_raycast_enabled() ||
+         trace_data.point_correction.isValid())
+         return false;
+     if (!trace_data.direction_fields.empty() && settings.w[DIRECTION] > 0.0f)
+@@ -2250,6 +2250,12 @@ static DirectSolver& begin_direct_solve(const TraceData& trace_data, const LossS
+         grid.spacing = trace_data.ngv->sliceSpacing();
+         grid.z_min = settings.z_min;
+         grid.z_max = settings.z_max;
++        // As in gen_normal_loss().
++        const auto& lock = settings.merger_lock;
++        grid.snap_range = lock.effective_snap_range();
++        grid.snap_trigger = lock.enable ? std::min(4.0, 0.5 * grid.snap_range) : 4.0;
++        grid.turn_cos = lock.snap_seg_turn_cos();
++        grid.coast = lock.enable;
+         grid.tiles = &solver.tiles;
+     }
+     solver.problem.begin(grid);
+@@ -2323,9 +2329,11 @@ static float direct_local_optimization(int radius, const cv::Vec2i& p, TracePara
+     return std::sqrt(result.cost / std::max<size_t>(1, problem.terms()));
+ }
+ 
+-// The first solve of a new vertex: its distance and straightness losses, everything else held.
++// The first solve of a new vertex: its distance and straightness losses and, with the merger lock, the pull towards
++// the extrapolated sheet. Everything else is held.
+ static void direct_place_vertex(const cv::Vec2i& p, TraceParameters& params, const TraceData& trace_data,
+-                                const LossSettings& settings, const ceres::Solver::Options& options)
++                                const LossSettings& settings, const ceres::Solver::Options& options,
++                                const std::optional<vc::tracer::local_solve::Offset>& prior)
+ {
+     auto& problem = begin_direct_solve(trace_data, settings).problem;
+     int ids[5][5];
+@@ -2350,6 +2358,7 @@ static void direct_place_vertex(const cv::Vec2i& p, TraceParameters& params, con
+             problem.straight(id(a), id(b), id(c), settings.w[LossType::STRAIGHT], settings.merger_lock.straight_cos_th());
+         }
+     }
++    if (prior) problem.offset(id({0, 0}), *prior);
+     problem.solve({.max_iterations = options.max_num_iterations, .function_tolerance = options.function_tolerance});
+ }
+ 
+@@ -4239,8 +4248,14 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
+                     trace_params.dpoints(p) = init;
+ 
+                     trace_params.state(p) = STATE_LOC_VALID | STATE_COORD_VALID;
++                    const auto& lock = gen_loss.merger_lock;
++                    const bool use_prior = use_ml && has_extrap && cv::norm(n_ref) > 0.5 && lock.extrap_weight > 0.0;
+                     if (direct_solver_applies(trace_data, gen_loss)) {
+-                        direct_place_vertex(p, trace_params, trace_data, gen_loss, options);
++                        std::optional<vc::tracer::local_solve::Offset> prior;
++                        if (use_prior)
++                            prior = {{p_extrap[0], p_extrap[1], p_extrap[2]}, {n_ref[0], n_ref[1], n_ref[2]},
++                                     lock.extrap_deadzone_vx, lock.extrap_weight};
++                        direct_place_vertex(p, trace_params, trace_data, gen_loss, options, prior);
+                     } else {
+                         ceres::Problem problem;
+                         DirectionLosses directions(problem);
+@@ -4248,11 +4263,9 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
+ 
+                         add_losses(problem, p, trace_params, trace_data, gen_loss, flags);
+                         add_direction_losses(directions, p, trace_params, trace_data, gen_loss);
+-                        if (use_ml && has_extrap && cv::norm(n_ref) > 0.5 && gen_loss.merger_lock.extrap_weight > 0.0) {
++                        if (use_prior) {
+                             problem.AddResidualBlock(
+-                                NormalOffsetPriorLoss::Create(p_extrap, n_ref,
+-                                                              gen_loss.merger_lock.extrap_deadzone_vx,
+-                                                              gen_loss.merger_lock.extrap_weight),
++                                NormalOffsetPriorLoss::Create(p_extrap, n_ref, lock.extrap_deadzone_vx, lock.extrap_weight),
+                                 nullptr, &trace_params.dpoints(p)[0]);
+                         }
+ 
+diff --git a/volume-cartographer/core/src/LocalSolve.hpp b/volume-cartographer/core/src/LocalSolve.hpp
+index e9922638..ff4ca1b3 100644
+--- a/volume-cartographer/core/src/LocalSolve.hpp
++++ b/volume-cartographer/core/src/LocalSolve.hpp
+@@ -33,8 +33,6 @@ namespace vc::tracer::local_solve {
+ inline constexpr float kRoiRadius = 64.0f;    // NormalConstraintPlane::roi_radius_
+ inline constexpr float kPathRadius = 80.0f;   // NormalConstraintPlane::query_radius_
+ inline constexpr float kSnapMove = 1.0f;      // NormalConstraintPlane::cache_radius_snap_
+-inline constexpr double kSnapRange = 16.0;    // snap_search_range
+-inline constexpr double kSnapTrigger = 4.0;   // snap_trig_th
+ 
+ // Eight floats at a time (GCC and Clang vector types: AVX, SSE or NEON, whatever the build targets).
+ using Float8 = float __attribute__((vector_size(32)));
+@@ -193,6 +191,11 @@ struct Grid {
+     double scale = 1.0;
+     int spacing = 1;
+     int z_min = -1, z_max = std::numeric_limits<int>::max();
++    double snap_range = 16.0;     // snap_search_range
++    double snap_trigger = 4.0;    // snap_trig_th
++    double turn_cos = -1.0;       // max_snap_seg_turn_cos: the merger lock leaves out segments turned farther from the edge
++    bool coast = false;           // coast_on_no_snap: no snap pair costs nothing
++    bool turnLimit() const { return turn_cos > -0.99; }
+     Tiles* tiles = nullptr;
+ };
+ 
+@@ -268,14 +271,17 @@ inline double normalTerm(const Grid& grid, NormalTerm& term, const double* a, co
+         const float fnx = float(nx), fny = float(ny);
+         const Float8 one = Float8{} + 1.0f, ten = Float8{} + 10.0f;
+         const Int8 sign = Int8{} + std::numeric_limits<int32_t>::min();
++        const bool limit = grid.turnLimit();
++        const float turn = float(grid.turn_cos);
+         for (int i = 0; i < tile.stride;) {
+             // Short float sums, collected in double.
+             Float8 s{}, sx{}, sy{};
+             for (const int end = std::min(tile.stride, i + 128); i < end; i += 8) {
+                 const Float8 dx = mx - load8(MX + i), dy = my - load8(MY + i), d = dx * dx + dy * dy;
+-                const Float8 w = Float8(Int8(one / (d > ten ? d : ten)) & Int8(d <= kRoiRadius * kRoiRadius));
+-                const Float8 sx_ = load8(NX + i), sy_ = load8(NY + i);
+-                const Float8 signed_w = Float8(Int8(w) ^ (Int8(fnx * sx_ + fny * sy_) & sign));
++                Float8 w = Float8(Int8(one / (d > ten ? d : ten)) & Int8(d <= kRoiRadius * kRoiRadius));
++                const Float8 sx_ = load8(NX + i), sy_ = load8(NY + i), along = fnx * sx_ + fny * sy_;
++                if (limit) w = Float8(Int8(w) & (Int8(along >= turn) | Int8(along <= -turn)));
++                const Float8 signed_w = Float8(Int8(w) ^ (Int8(along) & sign));
+                 s += w;
+                 sx += signed_w * sx_;
+                 sy += signed_w * sy_;
+@@ -317,12 +323,20 @@ inline double normalTerm(const Grid& grid, NormalTerm& term, const double* a, co
+     if (term.w_snap != 0.0) {
+         const float move = (x1 - term.x1) * (x1 - term.x1) + (y1 - term.y1) * (y1 - term.y1) +
+                            (x2 - term.x2) * (x2 - term.x2) + (y2 - term.y2) * (y2 - term.y2);
+-        if (term.slice != slice || !(move < kSnapMove * kSnapMove)) {
++        // With a turn limit the pair depends on the edge's direction and is looked up every time.
++        if (grid.turnLimit() || term.slice != slice || !(move < kSnapMove * kSnapMove)) {
+             term.slice = slice;
+             term.x1 = x1; term.y1 = y1; term.x2 = x2; term.y2 = y2;
+             term.found = false;
+             const float *AX = tile.ax(), *AY = tile.ay(), *BX = tile.bx(), *BY = tile.by();
+-            constexpr float trigger = float(kSnapTrigger * kSnapTrigger), range = float(kSnapRange * kSnapRange);
++            const float trigger = float(grid.snap_trigger * grid.snap_trigger), range = float(grid.snap_range * grid.snap_range);
++            const float *MX = tile.mx(), *MY = tile.my(), *NX = tile.nx(), *NY = tile.ny();
++            // The merger lock: segment i lies along the edge, j along i, and j's middle within the range of i's line.
++            const auto lies_along_edge = [&](int i) { return std::abs(nx * NX[i] + ny * NY[i]) >= grid.turn_cos; };
++            const auto continues = [&](int i, int j) {
++                return std::abs(NX[j] * NX[i] + NY[j] * NY[i]) >= grid.turn_cos &&
++                       std::abs((MX[j] - x2) * NX[i] + (MY[j] - y2) * NY[i]) <= grid.snap_range;
++            };
+             float best = std::numeric_limits<float>::max();
+             for (int block = 0; block < tile.stride; block += 8) {
+                 const Float8 ax = load8(AX + block), ay = load8(AY + block);
+@@ -339,11 +353,13 @@ inline double normalTerm(const Grid& grid, NormalTerm& term, const double* a, co
+                 for (int q = 0; q < 8; ++q) {
+                     if (!(d2[q] < trigger)) continue;
+                     const int i = block + q;
++                    if (grid.turnLimit() && !lies_along_edge(i)) continue;
+                     for (const int j : {i + 1, i - 1}) {
+                         if (!(tile.link[i] & (j > i ? 2 : 1))) continue;
++                        if (grid.turnLimit() && !continues(i, j)) continue;
+                         const float d1 = pointSegmentSq(x1, y1, AX[j], AY[j], BX[j], BY[j]);
+                         if (!(d1 < range)) continue;
+-                        const float d = 0.5f * (std::sqrt(d1) / float(kSnapRange) + std::sqrt(d2[q]) / float(kSnapTrigger));
++                        const float d = 0.5f * (std::sqrt(d1) / float(grid.snap_range) + std::sqrt(d2[q]) / float(grid.snap_trigger));
+                         if (d < best) {
+                             best = d;
+                             term.found = true;
+@@ -370,14 +386,14 @@ inline double normalTerm(const Grid& grid, NormalTerm& term, const double* a, co
+                 return root / range;
+             };
+             double h1[2], h2[2];
+-            const double d1 = distance(p1x, p1y, term.pair.data(), kSnapRange, h1);
+-            const double d2 = distance(p2x, p2y, term.pair.data() + 4, kSnapTrigger, h2);
++            const double d1 = distance(p1x, p1y, term.pair.data(), grid.snap_range, h1);
++            const double d2 = distance(p2x, p2y, term.pair.data() + 4, grid.snap_trigger, h2);
+             value += term.w_snap * (d1 * (1 - d2) + d2);
+             g1x += term.w_snap * (1 - d2) * h1[0];
+             g1y += term.w_snap * (1 - d2) * h1[1];
+             g2x += term.w_snap * (1 - d1) * h2[0];
+             g2y += term.w_snap * (1 - d1) * h2[1];
+-        } else {
++        } else if (!grid.coast) {
+             value += term.w_snap;
+         }
+     }
+@@ -468,6 +484,20 @@ inline double dirichletTerm(double unit, double w, double eps_abs, double eps_re
+     return w * (e - 4);
+ }
+ 
++// NormalOffsetPriorLoss: keeps a new vertex near the plane through `at` with normal `n`
++struct Offset {
++    std::array<double, 3> at, n;
++    double deadzone, w;
++};
++inline double offsetTerm(const Offset& o, const double* p, double* J)
++{
++    const double d = (p[0] - o.at[0]) * o.n[0] + (p[1] - o.at[1]) * o.n[1] + (p[2] - o.at[2]) * o.n[2];
++    const bool inside = std::abs(d) <= o.deadzone;
++    const double slope = 0.1 * o.w + (inside ? 0.0 : o.w);
++    for (int i = 0; i < 3; ++i) J[i] = slope * o.n[i];
++    return 0.1 * o.w * d + (inside ? 0.0 : std::copysign(o.w * (std::abs(d) - o.deadzone), d));
++}
++
+ // One problem: vertices (some free), terms, and Ceres' trust-region loop.
+ class Problem {
+ public:
+@@ -488,6 +518,7 @@ public:
+         free_.clear();
+         terms_.clear();
+         normals_.clear();
++        offsets_.clear();
+         unknowns_ = 0;
+         band_ = 3;
+         if (grid_.tiles) grid_.tiles->beginSolve(grid_.volume);
+@@ -508,6 +539,10 @@ public:
+         if (add({Kind::Normal, 4, {a, b1, b2, c}, 0, 0, int(normals_.size())}))
+             normals_.push_back({.plane = plane, .w_normal = w_normal, .w_snap = w_snap});
+     }
++    void offset(int p, const Offset& o)
++    {
++        if (add({Kind::Offset, 1, {p, 0, 0, 0}, 0, 0, int(offsets_.size())})) offsets_.push_back(o);
++    }
+     size_t terms() const { return terms_.size(); }
+     int unknowns() const { return unknowns_; }
+ 
+@@ -602,13 +637,13 @@ public:
+     double term(size_t i, double* J) { return evaluateTerm(terms_[i], J); }
+ 
+ private:
+-    enum class Kind : uint8_t { Dist, Straight, Dirichlet, Normal };
++    enum class Kind : uint8_t { Dist, Straight, Dirichlet, Normal, Offset };
+     struct Term {
+         Kind kind;
+         uint8_t count;
+         std::array<int, 4> point;
+         double w, p;
+-        int normal;
++        int extra;  // place in normals_ or offsets_
+     };
+ 
+     bool add(const Term& term)
+@@ -638,7 +673,8 @@ private:
+             case Kind::Dist: return distTerm(t.p, t.w, p(0), p(1), J);
+             case Kind::Straight: return straightTerm(t.w, t.p, p(0), p(1), p(2), J);
+             case Kind::Dirichlet: return dirichletTerm(t.p, t.w, 1e-8, 1e-2, p(0), p(1), p(2), J);
+-            case Kind::Normal: return normalTerm(grid_, normals_[t.normal], p(0), p(1), p(2), p(3), J);
++            case Kind::Normal: return normalTerm(grid_, normals_[t.extra], p(0), p(1), p(2), p(3), J);
++            case Kind::Offset: return offsetTerm(offsets_[t.extra], p(0), J);
+         }
+         return 0;
+     }
+@@ -760,6 +796,7 @@ private:
+     std::vector<int> free_;
+     std::vector<Term> terms_;
+     std::vector<NormalTerm> normals_;
++    std::vector<Offset> offsets_;
+     int unknowns_ = 0, band_ = 3;
+     std::vector<double> x_, candidate_, scale_, step_, damp_, H_, H2_, g_, g2_, U_;
+ };
+diff --git a/volume-cartographer/core/test/test_local_solve.cpp b/volume-cartographer/core/test/test_local_solve.cpp
+index 503c2efb..780a867f 100644
+--- a/volume-cartographer/core/test/test_local_solve.cpp
++++ b/volume-cartographer/core/test/test_local_solve.cpp
+@@ -80,7 +80,18 @@ TEST_CASE("normal terms and their derivatives equal those of NormalConstraintPla
+     Grids grids;
+     ls::Tiles tiles;
+     tiles.beginSolve(grids.volume.get());
+-    const ls::Grid grid = grids.grid(tiles);
++    ls::Grid grid = grids.grid(tiles);
++    // With the merger lock: its default limits, as GrowPatch passes them.
++    bool lock = false;
++    SUBCASE("plain") {}
++    SUBCASE("merger lock")
++    {
++        lock = true;
++        grid.snap_range = 4.0;
++        grid.snap_trigger = 2.0;
++        grid.turn_cos = std::cos(22.0 * 3.14159265358979323846 / 180.0);
++        grid.coast = true;
++    }
+     std::mt19937 rng(1);
+     std::normal_distribution<double> noise;
+     int nonzero = 0, differ = 0;
+@@ -93,7 +104,8 @@ TEST_CASE("normal terms and their derivatives equal those of NormalConstraintPla
+             q[i][0] = sheetX(q[i][1], q[i][2]) + 3 * noise(rng);
+         }
+         const int plane = trial % 3;
+-        std::unique_ptr<ceres::CostFunction> term(NormalConstraintPlane::Create(*grids.volume, plane, 10.0, 0.1));
++        std::unique_ptr<ceres::CostFunction> term(NormalConstraintPlane::Create(
++            *grids.volume, plane, 10.0, 0.1, false, -1, -1, false, grid.snap_range, grid.turn_cos, lock, grid.snap_trigger));
+         const double* parameters[4] = {q[0], q[1], q[2], q[3]};
+         double* jacobians[4] = {expected, expected + 3, expected + 6, expected + 9};
+         REQUIRE(term->Evaluate(parameters, &r, jacobians));
+@@ -109,6 +121,22 @@ TEST_CASE("normal terms and their derivatives equal those of NormalConstraintPla
+     CHECK(differ <= 3);
+ }
+ 
++TEST_CASE("the merger lock's placement term equals NormalOffsetPriorLoss")
++{
++    std::mt19937 rng(3);
++    std::normal_distribution<double> noise;
++    for (int trial = 0; trial < 200; ++trial) {
++        const cv::Vec3d at(noise(rng), noise(rng), noise(rng)), n = cv::normalize(cv::Vec3d(noise(rng), noise(rng), noise(rng)));
++        const double p[3] = {at[0] + 3 * noise(rng), at[1] + 3 * noise(rng), at[2] + 3 * noise(rng)};
++        std::unique_ptr<ceres::CostFunction> term(NormalOffsetPriorLoss::Create(at, n, 1.5, 0.5));
++        const double* parameters[1] = {p};
++        double r, expected[3], J[3], *jacobians[1] = {expected};
++        REQUIRE(term->Evaluate(parameters, &r, jacobians));
++        CHECK(ls::offsetTerm({{at[0], at[1], at[2]}, {n[0], n[1], n[2]}, 1.5, 0.5}, p, J) == doctest::Approx(r));
++        for (int i = 0; i < 3; ++i) CHECK(J[i] == doctest::Approx(expected[i]));
++    }
++}
++
+ TEST_CASE("a whole window ends at the cost that ceres::Solve finds, and held vertices stay")
+ {
+     Grids grids;
+diff --git a/volume-cartographer/core/test/test_merger_sheet_lock.cpp b/volume-cartographer/core/test/test_merger_sheet_lock.cpp
+index 80cbab87..8c7cc901 100644
+--- a/volume-cartographer/core/test/test_merger_sheet_lock.cpp
++++ b/volume-cartographer/core/test/test_merger_sheet_lock.cpp
+@@ -360,7 +360,7 @@ TEST_CASE("merger sheet lock prevents Y-junction sheet jump while disabled prese
+         }
+     }
+ 
+-    auto run_case = [&](bool enable_ml, int rng_seed = 42) -> std::unique_ptr<QuadSurface> {
++    auto run_case = [&](bool enable_ml, int rng_seed = 42, const char* local_solver = "ceres") -> std::unique_ptr<QuadSurface> {
+         set_env_var("VC_GROWPATCH_RNG_SEED", std::to_string(rng_seed).c_str());
+         QuadSurface seed_copy(seed_pts.clone(), {1.0f / 16.0f, 1.0f / 16.0f});
+         nlohmann::json params = {
+@@ -386,7 +386,8 @@ TEST_CASE("merger sheet lock prevents Y-junction sheet jump while disabled prese
+             {"merger_extrap_weight", 0.6},
+             {"merger_ct_gap_enable", true},
+             {"merger_ct_sheet_min", 100.0},
+-            {"merger_ct_gap_drop", 40.0}
++            {"merger_ct_gap_drop", 40.0},
++            {"local_solver", local_solver}
+         };
+         return std::unique_ptr<QuadSurface>(
+             tracer(arr_ref, 1.0f, cv::Vec3f(60, 128, 60), params, 9.362f, &seed_copy));
+@@ -425,6 +426,16 @@ TEST_CASE("merger sheet lock prevents Y-junction sheet jump while disabled prese
+         CHECK(st.on_sheet_b == 0);
+         CHECK(std::abs(st.mean_z_past - 60.0) < 1.0);
+     }
++
++    // The same with the direct local solver
++    for (int seed : {42, 0, 2, 10, 69}) {
++        auto ms = run_case(true, seed, "direct");
++        YJunctionStats st = eval_y_junction(ms.get());
++        REQUIRE(st.past_merger >= 10);
++        CHECK(static_cast<double>(st.on_sheet_a) / static_cast<double>(st.past_merger) >= 0.98);
++        CHECK(st.on_sheet_b == 0);
++        CHECK(std::abs(st.mean_z_past - 60.0) < 1.0);
++    }
+     set_env_var("VC_GROWPATCH_RNG_SEED", "42");
+ }
+ 
