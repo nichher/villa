@@ -4,6 +4,7 @@
 #include "vc/tracer/SheetGrowth.hpp"
 #include "GrowPatchDirectionLoss.hpp"
 #include "GrowPatchStraightLoss.hpp"
+#include "LocalSolve.hpp"
 #include <opencv2/core.hpp>
 #include <opencv2/imgproc.hpp>
 
@@ -656,6 +657,10 @@ struct TraceData {
     cv::Mat_<uchar> allowed_growth_mask;
 
     vcr::Array* raw_volume = nullptr;
+
+    // "local_solver": "direct": the small solves run in LocalSolve.hpp where it knows every term.
+    bool direct_solver = false;
+    double direct_tolerance = 1e-6;  // relative change of the cost at which a small solve ends, as in Ceres
 };
 
 class ReferenceClearanceCost {
@@ -2218,6 +2223,136 @@ struct LocalOptTimingAccumulator {
     }
 };
 
+// Whether LocalSolve.hpp has every term that a local solve would get.
+static bool direct_solver_applies(const TraceData& trace_data, const LossSettings& settings)
+{
+    if (!trace_data.direct_solver || settings.merger_lock.enable || settings.reference_raycast_enabled() ||
+        trace_data.point_correction.isValid())
+        return false;
+    if (!trace_data.direction_fields.empty() && settings.w[DIRECTION] > 0.0f)
+        return false;
+    return std::all_of(settings.w_mats.begin(), settings.w_mats.end(), [](const auto& m) { return m.empty(); });
+}
+
+struct DirectSolver {
+    vc::tracer::local_solve::Tiles tiles;
+    vc::tracer::local_solve::Problem problem;
+    std::vector<int> ids;  // of the window's vertices: point number, -1 not added yet, -2 not usable
+};
+
+static DirectSolver& begin_direct_solve(const TraceData& trace_data, const LossSettings& settings)
+{
+    static thread_local DirectSolver solver;
+    vc::tracer::local_solve::Grid grid;
+    if (trace_data.ngv) {
+        grid.volume = trace_data.ngv;
+        grid.scale = trace_data.ngv->coordinateScale();
+        grid.spacing = trace_data.ngv->sliceSpacing();
+        grid.z_min = settings.z_min;
+        grid.z_max = settings.z_max;
+        grid.tiles = &solver.tiles;
+    }
+    solver.problem.begin(grid);
+    return solver;
+}
+
+// The problem of local_optimization(): every loss that touches a vertex within `radius` of p, with the vertices
+// farther away held.
+static float direct_local_optimization(int radius, const cv::Vec2i& p, TraceParameters& params,
+                                       const TraceData& trace_data, const LossSettings& settings, int max_iterations)
+{
+    DirectSolver& solver = begin_direct_solve(trace_data, settings);
+    auto& problem = solver.problem;
+    const int reach = radius + 3, side = 2 * reach + 1, rows = params.state.rows, cols = params.state.cols;
+    solver.ids.assign(size_t(side) * side, -2);
+    const auto in_grid = [&](const cv::Vec2i& q) { return q[0] >= 0 && q[1] >= 0 && q[0] < rows && q[1] < cols; };
+    const auto in_disc = [&](const cv::Vec2i& q) {
+        const int dy = q[0] - p[0], dx = q[1] - p[1];
+        return dy * dy + dx * dx <= radius * radius;
+    };
+    // Vertices whose losses are added; as in local_optimization(), not the outer two rows and columns.
+    const auto moves = [&](const cv::Vec2i& q) {
+        return in_disc(q) && q[0] >= 2 && q[1] >= 2 && q[0] <= rows - 3 && q[1] <= cols - 3;
+    };
+    const auto id_of = [&](const cv::Vec2i& q) -> int& {
+        return solver.ids[size_t(q[0] - p[0] + reach) * side + (q[1] - p[1] + reach)];
+    };
+    for (int pass = 0; pass < 2; ++pass)  // free vertices first, row by row: their order sets the band width
+        for (int y = p[0] - reach; y <= p[0] + reach; ++y)
+            for (int x = p[1] - reach; x <= p[1] + reach; ++x) {
+                const cv::Vec2i q{y, x};
+                if (in_disc(q) != (pass == 0) || !in_grid(q) || !coord_valid(params.state(q)) || !dpoint_valid(params.dpoints(q)))
+                    continue;
+                double* xyz = params.dpoints(q).val;
+                id_of(q) = problem.addPoint(xyz, pass == 0 && xyz != trace_data.seed_anchor.point());
+            }
+
+    const double w_dist = settings.w[LossType::DIST], w_straight = settings.w[LossType::STRAIGHT];
+    const double w_sdir = settings.w[LossType::SDIR], w_normal = settings.w[LossType::NORMAL], w_snap = settings.w[LossType::SNAP];
+    const double cos_th = settings.merger_lock.straight_cos_th();
+    const double dist_straight = static_cast<float>(params.unit * cv::norm(cv::Vec2i(0, 1)));
+    const double dist_diagonal = static_cast<float>(params.unit * cv::norm(cv::Vec2i(1, 1)));
+    const auto apart = [&](const cv::Vec2i& a, const cv::Vec2i& b) { return cv::norm(params.dpoints(a) - params.dpoints(b)) >= 1e-6; };
+    static const cv::Vec2i steps[4] = {{0, 1}, {1, 0}, {1, 1}, {1, -1}};
+    for (int y = p[0] - radius - 2; y <= p[0] + radius + 2; ++y)
+        for (int x = p[1] - radius - 2; x <= p[1] + radius + 2; ++x) {
+            const cv::Vec2i q{y, x};
+            if (id_of(q) < 0) continue;
+            for (const auto& s : steps) {
+                const cv::Vec2i next = q + s, last = q - s;
+                const bool has_next = id_of(next) >= 0, touches = moves(q) || moves(next);
+                if (has_next && touches)
+                    problem.dist(id_of(q), id_of(next), s[0] && s[1] ? dist_diagonal : dist_straight, w_dist);
+                if (has_next && id_of(last) >= 0 && (touches || moves(last)) && apart(last, q) && apart(q, next))
+                    problem.straight(id_of(last), id_of(q), id_of(next), w_straight, cos_th);
+            }
+            const cv::Vec2i u{y, x + 1}, v{y + 1, x}, d{y + 1, x + 1};
+            if (id_of(u) < 0 || id_of(v) < 0) continue;
+            const bool touches = moves(q) || moves(u) || moves(v);
+            if (touches && w_sdir > 0 && apart(q, u) && apart(q, v))
+                problem.dirichlet(id_of(q), id_of(u), id_of(v), w_sdir, params.unit);
+            if (trace_data.ngv && id_of(d) >= 0 && (touches || moves(d)))
+                for (int plane = 0; plane < 3; ++plane) {
+                    problem.normal(id_of(q), id_of(u), id_of(v), id_of(d), plane, w_normal, w_snap);
+                    problem.normal(id_of(d), id_of(v), id_of(u), id_of(q), plane, w_normal, w_snap);
+                    problem.normal(id_of(u), id_of(d), id_of(q), id_of(v), plane, w_normal, w_snap);
+                    problem.normal(id_of(v), id_of(q), id_of(d), id_of(u), plane, w_normal, w_snap);
+                }
+        }
+    const auto result = problem.solve({.max_iterations = max_iterations, .function_tolerance = trace_data.direct_tolerance});
+    return std::sqrt(result.cost / std::max<size_t>(1, problem.terms()));
+}
+
+// The first solve of a new vertex: its distance and straightness losses, everything else held.
+static void direct_place_vertex(const cv::Vec2i& p, TraceParameters& params, const TraceData& trace_data,
+                                const LossSettings& settings, const ceres::Solver::Options& options)
+{
+    auto& problem = begin_direct_solve(trace_data, settings).problem;
+    int ids[5][5];
+    for (int y = -2; y <= 2; ++y)
+        for (int x = -2; x <= 2; ++x) {
+            const cv::Vec2i q = p + cv::Vec2i(y, x);
+            ids[y + 2][x + 2] = coord_valid(params.state(q)) && dpoint_valid(params.dpoints(q))
+                ? problem.addPoint(params.dpoints(q).val, y == 0 && x == 0) : -2;
+        }
+    const auto id = [&](const cv::Vec2i& o) { return ids[o[0] + 2][o[1] + 2]; };
+    static const cv::Vec2i steps[4] = {{0, 1}, {1, 0}, {1, 1}, {1, -1}};
+    for (const auto& s : steps) {
+        const double target = static_cast<float>(params.unit * cv::norm(s));
+        for (int k = -1; k <= 1; k += 2)
+            if (id(k * s) >= 0) problem.dist(id({0, 0}), id(k * s), target, settings.w[LossType::DIST]);
+        for (int k = -2; k <= 0; ++k) {
+            const cv::Vec2i a = k * s, b = (k + 1) * s, c = (k + 2) * s;
+            if (id(a) < 0 || id(b) < 0 || id(c) < 0) continue;
+            if (cv::norm(params.dpoints(p + b) - params.dpoints(p + a)) < 1e-6 ||
+                cv::norm(params.dpoints(p + c) - params.dpoints(p + b)) < 1e-6)
+                continue;
+            problem.straight(id(a), id(b), id(c), settings.w[LossType::STRAIGHT], settings.merger_lock.straight_cos_th());
+        }
+    }
+    problem.solve({.max_iterations = options.max_num_iterations, .function_tolerance = options.function_tolerance});
+}
+
 static float local_optimization(int radius, const cv::Vec2i &p, TraceParameters &params,
     TraceData& trace_data, LossSettings &settings, bool quiet = false, bool parallel = false,
     const LocalOptimizationConfig* solver_config = nullptr,
@@ -2225,6 +2360,10 @@ static float local_optimization(int radius, const cv::Vec2i &p, TraceParameters 
 {
     // This Ceres problem is parameterised by locs; residuals are progressively added as the patch grows enforcing that
     // all points in the patch are correct distance in 2D vs 3D space, not too high curvature, near surface prediction, etc.
+    if (quiet && !parallel && !timing && direct_solver_applies(trace_data, settings))
+        return direct_local_optimization(radius, p, params, trace_data, settings,
+                                         solver_config ? solver_config->max_iterations : 1000);
+
     auto t0 = timing ? std::chrono::high_resolution_clock::now() : std::chrono::high_resolution_clock::time_point{};
 
     ceres::Problem problem;
@@ -2480,6 +2619,11 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
         }
     }
     TraceData trace_data(fields);
+    const std::string local_solver = params.value("local_solver", std::string("ceres"));
+    if (local_solver != "ceres" && local_solver != "direct")
+        throw std::runtime_error("local_solver must be \"ceres\" or \"direct\"");
+    trace_data.direct_solver = local_solver == "direct";
+    trace_data.direct_tolerance = params.value("local_solver_tolerance", 1e-6);
     if (anchor_requested) {
         const auto xyz = params.at("seed_anchor_xyz").get<std::vector<double>>();
         if (xyz.size() != 3) throw std::runtime_error("seed_anchor_xyz needs three coordinates");
@@ -4094,34 +4238,37 @@ static QuadSurface *tracer_body(vcr::Array& volume, float scale, cv::Vec3f origi
                         : (trace_params.dpoints(best_l) + random_perturbation());
                     trace_params.dpoints(p) = init;
 
-                    ceres::Problem problem;
-                    DirectionLosses directions(problem);
                     trace_params.state(p) = STATE_LOC_VALID | STATE_COORD_VALID;
+                    if (direct_solver_applies(trace_data, gen_loss)) {
+                        direct_place_vertex(p, trace_params, trace_data, gen_loss, options);
+                    } else {
+                        ceres::Problem problem;
+                        DirectionLosses directions(problem);
+                        int flags = LOSS_DIST | LOSS_STRAIGHT;
 
-                    int flags = LOSS_DIST | LOSS_STRAIGHT;
+                        add_losses(problem, p, trace_params, trace_data, gen_loss, flags);
+                        add_direction_losses(directions, p, trace_params, trace_data, gen_loss);
+                        if (use_ml && has_extrap && cv::norm(n_ref) > 0.5 && gen_loss.merger_lock.extrap_weight > 0.0) {
+                            problem.AddResidualBlock(
+                                NormalOffsetPriorLoss::Create(p_extrap, n_ref,
+                                                              gen_loss.merger_lock.extrap_deadzone_vx,
+                                                              gen_loss.merger_lock.extrap_weight),
+                                nullptr, &trace_params.dpoints(p)[0]);
+                        }
 
-                    add_losses(problem, p, trace_params, trace_data, gen_loss, flags);
-                    add_direction_losses(directions, p, trace_params, trace_data, gen_loss);
-                    if (use_ml && has_extrap && cv::norm(n_ref) > 0.5 && gen_loss.merger_lock.extrap_weight > 0.0) {
-                        problem.AddResidualBlock(
-                            NormalOffsetPriorLoss::Create(p_extrap, n_ref,
-                                                          gen_loss.merger_lock.extrap_deadzone_vx,
-                                                          gen_loss.merger_lock.extrap_weight),
-                            nullptr, &trace_params.dpoints(p)[0]);
+                        const auto fixParameters = [&] {
+                            std::vector<double*> parameter_blocks;
+                            problem.GetParameterBlocks(&parameter_blocks);
+                            double* candidate = trace_params.dpoints(p).val;
+                            for (auto* block : parameter_blocks)
+                                if (block != candidate)
+                                    problem.SetParameterBlockConstant(block);
+                        };
+                        fixParameters();
+
+                        ceres::Solver::Summary summary;
+                        directions.solve(options, trace_data.seed_anchor, fixParameters, summary);
                     }
-
-                    const auto fixParameters = [&] {
-                        std::vector<double*> parameter_blocks;
-                        problem.GetParameterBlocks(&parameter_blocks);
-                        double* candidate = trace_params.dpoints(p).val;
-                        for (auto* block : parameter_blocks)
-                            if (block != candidate)
-                                problem.SetParameterBlockConstant(block);
-                    };
-                    fixParameters();
-
-                    ceres::Solver::Summary summary;
-                    directions.solve(options, trace_data.seed_anchor, fixParameters, summary);
 
                     local_optimization(1, p, trace_params, trace_data, gen_loss, true, false);
                     if (local_opt_r > 1)

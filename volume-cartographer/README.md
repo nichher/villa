@@ -372,6 +372,22 @@ continues from generation 8 to 15 (1.41 cm² to 7.02 cm² here) and writes the
 result to a new `auto_grown_<timestamp>/` under the target directory, reading
 the remote volume as before.
 
+With a normal grid (`normal_grid_path`), most of the time goes into tens of
+thousands of small least-squares solves. `"local_solver": "direct"` runs them
+in a built-in solver instead of Ceres:
+
+```bash
+echo '{"mode": "seed", "normal_grid_path": "grids", "generations": 50, "thread_limit": 1, "local_solver": "direct"}' > params.json
+```
+
+The default is `"ceres"`. The direct solver minimises the same losses with the
+same stopping rules, but rounds differently. Growing amplifies rounding, so the
+surface is not the one Ceres gives: it differs about as much as two Ceres runs
+with different `--rng-seed`. Each thread keeps up to about 200 MB of grid
+segments, so many threads in one process need more memory. Runs that use a
+merger lock, reference ray casting, point corrections, direction fields or per-
+vertex weights keep using Ceres.
+
 The Ceres grower can use a local volume of sheet directions when continuing a
 segment. For example, save the following as `guide.json` and run
 `vc_grow_seg_from_seed -v "$URL" -t out -p guide.json --resume seed --resume-opt skip`.

@@ -30,6 +30,7 @@ public:
             throw std::runtime_error("seed anchor absent, moved or duplicated");
         point_ = p;
     }
+    const double* point() const { return point_; }
     void verify() const {
         if (enabled_ && !matches(point_))
             throw std::runtime_error("seed anchor was lost or moved");
