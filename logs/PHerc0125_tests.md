@@ -1,0 +1,26 @@
+# LEAD PHerc0125. Written 26 Dec 2026, 17:36Z, before any of the tests below was computed.
+Seen so far: pictures of 0125_000 to 0125_007 in both orders; row heights of 0125_003 only (measured in true height z, 9.362 um voxels): 7670, 8190, 8730, 9290, 9810, 10350 (steps 4.87 to 5.24 mm, mean 536 voxels = 5.02 mm); the reading of 003 and 002 on their shared 2.8 cm2 agrees at r 0.845 (same voxels, same reader: proves only that the tracing does not matter).
+PREDICTION from 003: text rows at z = 8730 + 536 k (k = -3 .. 5: 7122, 7658, 8194, 8730, 9266, 9802, 10338, 10874, 11410).
+T1 OTHER PAPYRUS. For every 0125 piece in order "out", cells within 15 voxels of 003 removed (and of an already counted piece), row profile against z, band-passed; C = mean of profile x cos(2 pi (z - 8730) / 536) divided by the profile's own rms x 0.707. Prediction: C > 0 on average. Null: the same with 1,000 random phases and periods 300 to 900 voxels (phase kept common to all pieces). PASS: observed mean C above the 99th percentile of random (phase, period) pairs. Order "in" is the control: must not pass. Because a scroll can be tilted or squeezed, a second reading allows one linear drift of the phase with position; its null gets the same freedom.
+T2 SHUFFLED layers of 003: row signal (LINE test) must vanish. T3 DEPTH: signal strongest within +-3 voxels, much weaker at +-16.
+T4 SECOND FAMILY v8-in on the same renders: profile correlation with the 003 profile above 0.5.
+T5 TILES: turned by 17 degrees and with another tile offset, the row heights must stay within 60 voxels.
+T6 CT only: mean raw brightness against depth at the brightest marks and beside them, with no model.
+T7 NEW TRACES around 003 (both sides along the rows, one wrap in, one wrap out), traced after this line, read once, same statistic as T1.
+Known false rate of the LINE test on wrong-order maps of all scrolls is reported beside it.
+A pass of T1 or T7 plus T2, T4, T5 = "rows of writing very probable". Letters only if a person can name them.
+Sat Dec 26 17:29:58 UTC 2026
+RESULT T1 (about 17:31Z, 21 pieces, 99 cm2 of other papyrus): out mean C .104, random 95/99 % .084/.115, p = .022: NOT PASSED at the frozen 1 % mark (near miss). Order in: .043, p = .24.
+RESULT T1 with all 32 other pieces, 127 cm2 (17:36Z): out .088, 99 % mark .109, p = .033: NOT PASSED. In: .058, p = .13.
+RESULT T2: rows gone when shuffled (row rms .0020 against .0343): pass.
+T6: marks are 3 to 5 grey levels DARKER than their surroundings at 0 to -8 voxels (sd 24); on PHerc0841 the known ink was about 5 brighter (2.4 um). Speaks against ink of that kind; gaps and cracks are dark too.
+Web: no public claim on PHerc0125; one public survey of 3 patches saw speckle only.
+RESULT T4 (17:40Z): v8-in, order out: row profile correlates .67 with 003 (95 % of circularly shifted: .35), C = .52: PASS (> .5). Its picture is speckle, no letters; it does not pass the LINE test itself (LINE .16, z 2.0, PER .42). Orders in and shuffled still running.
+RESULT T5 (17:49Z): grid moved by 96 / 56 pixels: row profile corr 1.00; turned 17 degrees: .96: PASS.
+RESULT T4 addition: v8-in in the WRONG order also correlates .45 with the rows (95 % of shifted .32), pixel correlation only .08: part of the row pattern may be papyrus structure.
+RESULT T7, first 12 of 18 new pieces (85 cm2, 17:57Z): out mean C .012, p = .38; in .076, p = .09: NOT PASSED. The rows do not continue at the predicted heights.
+T8, written 18:00Z BEFORE computing it (after seeing that T1/T7 fail for one common height, and having looked at overviews of the new pieces): text on other wraps may be shifted in height by crushing, but keeps its line spacing. For every 0125 / 0125n piece except 003: phase-free power of the row profile at period 536 +- 30 voxels as a share of its power at periods 300 to 1000. Prediction: larger in order "out" than in "in" (paired over pieces, sign-flip test), and 536 is the best or near-best period of the summed out-spectrum. PASS: p < .01 one-sided AND the summed out-spectrum peaks within 536 +- 50. Post hoc idea, period fixed from 003 only.
+RESULT T8 (18:01Z, 36 pieces): share of power at 536 +- 30: out .118, in .115, p = .42: NOT PASSED. The ~5 mm rhythm is equally present in the wrong order: probably papyrus or tile structure, not lines of text.
+T9 REBUILT VOLUME, written 18:04Z before any reading of it: 20261202110721 (vctomo pag1000, same raw frames), surfaces moved with the team's published transform 20261202110721-to-20250821151825-r1, checked by render correlation (must be >= .8 at the best depth, best depth within 1 voxel). Real ink predicts: same rows (profile corr with the old reading >= .7), marks as strong or stronger. Same raw data: a pass is NOT independent proof; a failure (marks gone) speaks against ink.
+RESULT T7 final (18 new pieces, 101 cm2, 18:05Z): out -.013, p = .65; in .048, p = .17: FAILED. T8 with all 40 pieces: p = .31: FAILED.
+RESULT T9 (18:08Z): rebuilt volume, 003 and 002: row profile corr .97 (out) with the old reading, share above .5 doubled (.077 -> .151; .051 -> .109), but the WRONG order doubles as well (.034 -> .071 / .079). Pass as written, no new evidence for ink. Render correlation was not measured separately; the maps agree at .91 per pixel, so the surfaces hit the same papyrus.
