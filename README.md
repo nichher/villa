@@ -49,7 +49,7 @@ The marks look real, but writing should continue, unless the ink there is lost o
 - `code/`: the main scripts, as used. They expect our folder layout and public ink models that are not included, so they will not run as they are.
 - `surface/`: the sheet that holds the strip
 
-If you know this kind of writing, or have a better scan or ink model, please try the strip and open an issue or tell us what you see.
+If you know this kind of writing, or have a better scan or ink model, please try the strip and tell us what you see in a comment on this commit.
 
 ## Credit and licence
 
