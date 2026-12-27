@@ -54,3 +54,7 @@ If you know this kind of writing, or have a better scan or ink model, please try
 ## Credit and licence
 
 Scans and surface predictions: Vesuvius Challenge / EduceLab, CC BY-NC 4.0. The pictures and the surface are derived from them and carry the same licence. The ink readers used (argus-v3, reader-v3, v8-in, Hecate) are other people's public models. Our own scripts: MIT.
+
+## Another failed test
+
+[Walking a scroll turn by turn without a tracer](turn-by-turn-test.md): good in loose papyrus, fails in dense papyrus.
